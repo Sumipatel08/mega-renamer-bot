@@ -1,0 +1,19 @@
+{
+  "summary": "Backend-only. Rewrote /app/backend/tests/test_megabot_handlers.py for Store(db, SESSION_SECRET) and the new login/session flow using a FakeMega class patched over megabot.bot.MegaClient (no real MEGA account, no Telegram poller started). 48/48 tests pass (tests/test_megabot.py + test_megabot_handlers.py), including the live API and a real MEGA -9 login with fake creds. Each test uses a throwaway test_megabot_<rand> DB that gets dropped afterwards (I checked that none are left). Dashboard loads and shows the /login and /logout command cards.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": ["/app/backend/tests/test_megabot_handlers.py", "/app/backend/tests/test_megabot.py", "/app/test_reports/pytest/pytest_results.xml"],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "fail_until and notified are kept only in memory, so a backend restart resets the 120s login cooldown. Acceptable, but persist them in Mongo if MEGA lockouts are still a concern.",
+    "/login is not covered by the per-user rename lock. A /login sent while a /rename is running can overwrite the session mid-run. Low risk.",
+    "get_client: '/rename <one-arg>' with a saved session silently ignores the arg. Fine, but it is undocumented.",
+    "/rename email password with a different email replaces the saved session without logging out the old one with 'sml'. The old MEGA session stays open server-side (minor)."
+  ],
+  "updated_files": ["/app/backend/tests/test_megabot_handlers.py"],
+  "success_rate": {"backend": "100%", "frontend": "dashboard renders (smoke only)"},
+  "seed_data_creation": "None in the app DB. Tests use temporary test_megabot_* DBs and drop them.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Run: cd /app/backend && python -m pytest tests/ -q. FakeMega (class-level registry: instances, login_calls, login_exc, rename_exc, login_gate, progress) plus the fake_mega fixture patch botmod.MegaClient. mk_update(reply_from=...) accepts an int (reply to a user) or a SimpleNamespace (reply to a bot with text). Covered: login saves the encrypted session (no password or plaintext sid in the DB); /rename with no args builds MegaClient(sid, mk, uh) with no login; a /rename with the same email reuses the session; a different email triggers a new login and save; -9 starts the cooldown, which blocks both /login and /rename; no session gives 'Log in once first'; -15 clears session and email; other MegaErrors keep the session; logout sends 'sml' and unsets the session; /users and authorized_users leave out the session; plus the iteration_2 fixes (target_id, unexpected error, notify throttle, chunking, Movie.2024)."
+}

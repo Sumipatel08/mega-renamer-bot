@@ -1,4 +1,4 @@
-# Unit-level tests for MegaRenamerBot handlers, new_name, run_rename, MegaClient.rename_many, real MEGA login + API
+# Unit-level tests for MegaRenamerBot handlers, login/session/cooldown/logout flow,, new_name, run_rename, MegaClient.rename_many, real MEGA login + API
 import asyncio
 import os
 import sys
@@ -31,7 +31,7 @@ def run(coro_fn):
     async def main():
         name = f"test_megabot_{uuid.uuid4().hex[:8]}"
         cli = AsyncIOMotorClient(os.environ["MONGO_URL"])
-        store = Store(cli[name])
+        store = Store(cli[name], os.environ["SESSION_SECRET"])
         try:
             await coro_fn(store)
         finally:
@@ -59,7 +59,7 @@ def mk_update(uid, text="", args=None, username="tester", reply_from=None, cb_da
     msg = MagicMock()
     msg.text = text
     msg.delete = AsyncMock()
-    msg.reply_to_message = SimpleNamespace(from_user=SimpleNamespace(id=reply_from)) if reply_from else None
+    msg.reply_to_message = (reply_from if isinstance(reply_from, SimpleNamespace) else SimpleNamespace(from_user=SimpleNamespace(id=reply_from, is_bot=False), text="")) if reply_from else None
     tgbot = MagicMock()
     tgbot.send_message = AsyncMock()
     upd = MagicMock()
@@ -220,128 +220,361 @@ def fake_tree():
     return t
 
 
+class FakeMega:
+    """Stand-in for MegaClient: records constructor args + login calls (class-level registry)."""
+    instances = []
+    login_calls = []
+    login_exc = None
+    rename_exc = None
+    tree = None
+    renamed = None
+    login_gate = None
+    progress = False
+
+    def __init__(self, http, sid=None, master_key=None, user_handle=None):
+        self.sid, self.master_key, self.user_handle = sid, master_key, user_handle
+        self.requests = []
+        FakeMega.instances.append(self)
+
+    @classmethod
+    def reset(cls, **kw):
+        cls.instances, cls.login_calls = [], []
+        cls.login_exc = cls.rename_exc = cls.login_gate = None
+        cls.progress = False
+        cls.tree, cls.renamed = fake_tree(), []
+        for k, v in kw.items():
+            setattr(cls, k, v)
+
+    async def login(self, email, password, mfa=None):
+        FakeMega.login_calls.append((email, password, mfa))
+        if FakeMega.login_gate:
+            await FakeMega.login_gate.wait()
+        if FakeMega.login_exc:
+            raise FakeMega.login_exc
+        self.sid, self.master_key, self.user_handle = "SID123", [1, 2, 3, 4], "UH1"
+
+    async def fetch_tree(self):
+        if FakeMega.rename_exc:
+            raise FakeMega.rename_exc
+        return FakeMega.tree
+
+    async def rename_many(self, items, on_progress=None):
+        if FakeMega.progress:
+            await on_progress(1, 2)
+        FakeMega.renamed.extend(items)
+        return list(items), 0
+
+    async def request(self, cmds, retries=6):
+        self.requests.append(cmds)
+        return [0]
+
+
+@pytest.fixture
+def fake_mega():
+    FakeMega.reset()
+    with patch.object(botmod, "MegaClient", FakeMega):
+        yield FakeMega
+
+
+async def do_login(b, uid=OWNER, args=("A@B.c", "secretpw")):
+    upd, ctx, sent, _ = mk_update(uid, "/login", list(args))
+    await b.guard(b.login)(upd, ctx)
+    return upd, sent
+
+
+# ---------- login / session flow ----------
+class TestLoginSession:
+    def test_login_saves_encrypted_session_no_password(self, fake_mega):
+        async def body(store):
+            b = MegaRenamerBot(store, OWNER)
+            upd, sent = await do_login(b)
+            upd.effective_message.delete.assert_awaited()
+            assert "Logged in" in sent[0].edits[-1]
+            assert fake_mega.login_calls == [("A@B.c", "secretpw", None)]
+            raw = await store.db.bot_users.find_one({"tg_id": OWNER}, {"_id": 0})
+            assert raw["email"] == "a@b.c"
+            assert "secretpw" not in str(raw) and "SID123" not in str(raw) and "password" not in raw
+            assert store.decode_session(raw) == {"sid": "SID123", "mk": [1, 2, 3, 4], "uh": "UH1"}
+        run(body)
+
+    def test_login_2fa_and_usage(self, fake_mega):
+        async def body(store):
+            b = MegaRenamerBot(store, OWNER)
+            await do_login(b, args=("a@b.c", "pw", "123456"))
+            assert fake_mega.login_calls[-1] == ("a@b.c", "pw", "123456")
+            upd, ctx, sent, _ = mk_update(OWNER, "/login", ["a@b.c"])
+            await b.login(upd, ctx)
+            assert "Usage: /login" in sent[0].text
+        run(body)
+
+    def test_rename_after_login_reuses_session(self, fake_mega):
+        async def body(store):
+            b = MegaRenamerBot(store, OWNER)
+            await store.update_user(OWNER, prefix=P)
+            await do_login(b)
+            fake_mega.login_calls.clear()
+            fake_mega.instances.clear()
+            upd, ctx, sent, _ = mk_update(OWNER, "/rename", [])
+            await b.guard(b.rename)(upd, ctx)
+            assert fake_mega.login_calls == []
+            assert len(fake_mega.instances) == 1
+            c = fake_mega.instances[0]
+            assert (c.sid, c.master_key, c.user_handle) == ("SID123", [1, 2, 3, 4], "UH1")
+            assert sent[0].edits[-1].startswith("✅ Renamed 2 items")
+            assert {n.h: nn for n, nn in fake_mega.renamed} == {"f1": "@FreeDish1 [TG].mkv", "f2": "@FreeDish1 [TG].mp4"}
+        run(body)
+
+    def test_rename_with_same_email_reuses_session(self, fake_mega):
+        async def body(store):
+            b = MegaRenamerBot(store, OWNER)
+            await store.update_user(OWNER, prefix=P)
+            await do_login(b)
+            fake_mega.login_calls.clear()
+            upd, ctx, sent, _ = mk_update(OWNER, "/rename", ["a@B.C", "pw"])
+            await b.rename(upd, ctx)
+            assert fake_mega.login_calls == []
+            assert sent[0].edits[-1].startswith("✅")
+        run(body)
+
+    def test_rename_with_other_email_logs_in_and_saves(self, fake_mega):
+        async def body(store):
+            b = MegaRenamerBot(store, OWNER)
+            await store.update_user(OWNER, prefix=P)
+            await do_login(b)
+            upd, ctx, sent, _ = mk_update(OWNER, "/rename", ["other@x.y", "pw2"])
+            await b.rename(upd, ctx)
+            assert fake_mega.login_calls[-1] == ("other@x.y", "pw2", None)
+            assert (await store.get_user(OWNER))["email"] == "other@x.y"
+            assert sent[0].edits[-1].startswith("✅")
+        run(body)
+
+    def test_rename_with_args_no_session_logs_in_and_saves(self, fake_mega):
+        async def body(store):
+            b = MegaRenamerBot(store, OWNER)
+            await store.update_user(OWNER, prefix=P, folders=True)
+            upd, ctx, sent, _ = mk_update(OWNER, "/rename", ["a@b.c", "pw"])
+            await b.rename(upd, ctx)
+            assert len(fake_mega.login_calls) == 1
+            assert store.decode_session(await store.get_user(OWNER))["sid"] == "SID123"
+            names = {n.h: nn for n, nn in fake_mega.renamed}
+            assert names["d1"] == P and names["d2"] == P and len(names) == 4
+            assert "Folder Rename: ✅ Enabled" in sent[0].edits[-1]
+            assert (await store.stats())["renamed"] == 4
+        run(body)
+
+    def test_failed_login_sets_cooldown(self, fake_mega):
+        async def body(store):
+            b = MegaRenamerBot(store, OWNER)
+            fake_mega.login_exc = MegaError(-9)
+            upd, sent = await do_login(b)
+            assert "Login failed" in sent[0].edits[-1] and "wrong email or password" in sent[0].edits[-1]
+            assert b.fail_until[OWNER] - botmod.time.time() > 100
+            assert store.decode_session(await store.get_user(OWNER) or {}) is None
+            fake_mega.login_exc = None
+            upd, sent = await do_login(b)
+            assert len(fake_mega.login_calls) == 1  # second attempt NOT sent to MEGA
+            assert "Too many failed logins" in sent[0].edits[-1]
+            # /rename with creds during cooldown also blocked
+            await store.update_user(OWNER, prefix=P)
+            upd, ctx, sent, _ = mk_update(OWNER, "/rename", ["a@b.c", "pw"])
+            await b.rename(upd, ctx)
+            assert len(fake_mega.login_calls) == 1
+            assert "Too many failed logins" in sent[0].edits[-1]
+            # after cooldown passes, login allowed
+            b.fail_until[OWNER] = 0
+            upd, sent = await do_login(b)
+            assert len(fake_mega.login_calls) == 2 and "Logged in" in sent[0].edits[-1]
+        run(body)
+
+    def test_rename_no_session_no_args(self, fake_mega):
+        async def body(store):
+            b = MegaRenamerBot(store, OWNER)
+            await store.update_user(OWNER, prefix=P)
+            upd, ctx, sent, _ = mk_update(OWNER, "/rename", [])
+            await b.rename(upd, ctx)
+            assert "Log in once first" in sent[0].text
+            assert fake_mega.instances == []
+        run(body)
+
+    def test_rename_no_prefix(self, fake_mega):
+        async def body(store):
+            b = MegaRenamerBot(store, OWNER)
+            upd, ctx, sent, _ = mk_update(OWNER, "/rename", ["a@b.c", "pw"])
+            await b.rename(upd, ctx)
+            assert "Set a prefix first" in sent[0].text
+        run(body)
+
+    def test_session_expired_clears_session(self, fake_mega):
+        async def body(store):
+            b = MegaRenamerBot(store, OWNER)
+            await store.update_user(OWNER, prefix=P)
+            await do_login(b)
+            fake_mega.rename_exc = MegaError(-15)
+            upd, ctx, sent, _ = mk_update(OWNER, "/rename", [])
+            await b.rename(upd, ctx)
+            assert "session expired" in sent[0].edits[-1].lower() and "/login" in sent[0].edits[-1]
+            u = await store.get_user(OWNER)
+            assert "session" not in u and "email" not in u and u["prefix"] == P
+            upd, ctx, sent, _ = mk_update(OWNER, "/rename", [])
+            await b.rename(upd, ctx)
+            assert "Log in once first" in sent[0].text
+        run(body)
+
+    def test_other_megaerror_keeps_session(self, fake_mega):
+        async def body(store):
+            b = MegaRenamerBot(store, OWNER)
+            await store.update_user(OWNER, prefix=P)
+            await do_login(b)
+            fake_mega.rename_exc = MegaError(-3)
+            upd, ctx, sent, _ = mk_update(OWNER, "/rename", [])
+            await b.rename(upd, ctx)
+            assert sent[0].edits[-1].startswith("❌ Server busy")
+            assert "session" in await store.get_user(OWNER)
+        run(body)
+
+    def test_logout_removes_session_and_calls_sml(self, fake_mega):
+        async def body(store):
+            b = MegaRenamerBot(store, OWNER)
+            await store.update_user(OWNER, prefix=P)
+            await do_login(b)
+            fake_mega.instances.clear()
+            upd, ctx, sent, _ = mk_update(OWNER, "/logout")
+            await b.guard(b.logout)(upd, ctx)
+            assert "Logged out" in sent[0].text
+            assert fake_mega.instances[0].sid == "SID123"
+            assert fake_mega.instances[0].requests == [[{"a": "sml"}]]
+            u = await store.get_user(OWNER)
+            assert "session" not in u and "email" not in u and u["prefix"] == P
+        run(body)
+
+    def test_logout_without_session(self, fake_mega):
+        async def body(store):
+            b = MegaRenamerBot(store, OWNER)
+            upd, ctx, sent, _ = mk_update(OWNER, "/logout")
+            await b.logout(upd, ctx)
+            assert "Logged out" in sent[0].text and fake_mega.instances == []
+        run(body)
+
+    def test_users_excludes_session(self, fake_mega):
+        async def body(store):
+            b = MegaRenamerBot(store, OWNER)
+            await store.update_user(42, authorized=True, username="bob")
+            await do_login(b, uid=42)
+            rows = await store.authorized_users()
+            assert rows and "session" not in rows[0]
+            upd, ctx, sent, _ = mk_update(OWNER)
+            await b.guard(b.users, owner_only=True)(upd, ctx)
+            raw_sess = (await store.db.bot_users.find_one({"tg_id": 42}))["session"]
+            assert raw_sess not in sent[0].text and "Authorized users (1)" in sent[0].text
+        run(body)
+
+    def test_bad_secret_session_undecodable(self):
+        s = Store(None, os.environ["SESSION_SECRET"])
+        assert s.decode_session({"session": "garbage"}) is None
+        assert s.decode_session({}) is None
+
+
+# ---------- run_rename misc ----------
 class TestRunRename:
-    def _client(self, tree, renamed, login_exc=None):
-        inst = MagicMock()
-        inst.login = AsyncMock(side_effect=login_exc)
-        inst.fetch_tree = AsyncMock(return_value=tree)
-
-        async def rename_many(items, on_progress=None):
-            renamed.extend(items)
-            return list(items), 0
-        inst.rename_many = rename_many
-        return inst
-
     def test_walk(self):
         b = MegaRenamerBot(None, OWNER)
         t = fake_tree()
         assert {n.h for n in b.walk(t, t.root, False)} == {"f1", "f2", "f3"}
         assert {n.h for n in b.walk(t, t.root, True)} == {"f1", "f2", "f3", "d1", "d2"}
 
-    def test_rename_files_only_summary(self):
+    def test_rename_unexpected_exception_message(self, fake_mega):
         async def body(store):
             b = MegaRenamerBot(store, OWNER)
             await store.update_user(OWNER, prefix=P)
-            renamed = []
-            with patch.object(botmod, "MegaClient", return_value=self._client(fake_tree(), renamed)):
-                upd, ctx, sent, _ = mk_update(OWNER, "/rename", ["a@b.c", "pw"])
-                await b.guard(b.rename)(upd, ctx)
-            upd.effective_message.delete.assert_awaited()
-            names = {n.h: nn for n, nn in renamed}
-            assert names == {"f1": "@FreeDish1 [TG].mkv", "f2": "@FreeDish1 [TG].mp4"}
-            final = sent[0].edits[-1]
-            assert final.startswith("✅ Renamed 2 items")
-            assert "Prefix: @FreeDish1 [TG]" in final and "Folder Rename: 🚫 Disabled" in final
-            assert "Swap Mode: 🚫 Disabled" in final and "⏱️" in final
-            assert (await store.stats())["renamed"] == 2
-        run(body)
-
-    def test_rename_with_folders(self):
-        async def body(store):
-            b = MegaRenamerBot(store, OWNER)
-            await store.update_user(OWNER, prefix=P, folders=True)
-            renamed = []
-            with patch.object(botmod, "MegaClient", return_value=self._client(fake_tree(), renamed)):
-                upd, ctx, sent, _ = mk_update(OWNER, "/rename", ["a@b.c", "pw"])
-                await b.rename(upd, ctx)
-            names = {n.h: nn for n, nn in renamed}
-            assert names["d1"] == P and names["d2"] == P and len(names) == 4
-            assert "Folder Rename: ✅ Enabled" in sent[0].edits[-1]
-        run(body)
-
-    def test_rename_megaerror(self):
-        async def body(store):
-            b = MegaRenamerBot(store, OWNER)
-            await store.update_user(OWNER, prefix=P)
-            with patch.object(botmod, "MegaClient", return_value=self._client(fake_tree(), [], MegaError(-9))):
-                upd, ctx, sent, _ = mk_update(OWNER, "/rename", ["a@b.c", "pw"])
-                await b.rename(upd, ctx)
-            assert sent[0].edits[-1].startswith("❌ Not found / wrong email or password")
-        run(body)
-
-    def test_rename_no_prefix_and_usage(self):
-        async def body(store):
-            b = MegaRenamerBot(store, OWNER)
-            upd, ctx, sent, _ = mk_update(OWNER, "/rename", ["a@b.c"])
-            await b.rename(upd, ctx)
-            assert "Usage" in sent[0].text
+            fake_mega.login_exc = KeyError("k")
             upd, ctx, sent, _ = mk_update(OWNER, "/rename", ["a@b.c", "pw"])
             await b.rename(upd, ctx)
-            assert "Set a prefix first" in sent[0].text
+            assert sent[0].edits[-1] == "❌ Unexpected error. Please try again."
+            logs = await store.db.bot_logs.find({"level": "ERROR"}).to_list(10)
+            assert any("KeyError" in l["msg"] for l in logs)
+            assert not b.locks[OWNER].locked()
         run(body)
 
-    def test_rename_unexpected_exception_leaves_status(self):
-        """Non-MegaError (e.g. KeyError/ValueError from bad response) is not caught -> user never sees an error."""
+    def test_lock_prevents_concurrent(self, fake_mega):
         async def body(store):
             b = MegaRenamerBot(store, OWNER)
             await store.update_user(OWNER, prefix=P)
-            with patch.object(botmod, "MegaClient", return_value=self._client(fake_tree(), [], KeyError("k"))):
-                upd, ctx, sent, _ = mk_update(OWNER, "/rename", ["a@b.c", "pw"])
-                with pytest.raises(KeyError):
-                    await b.rename(upd, ctx)
-            # status message stuck at "Logging in" — documented as a bug
-            assert sent[0].edits == []
-        run(body)
-
-    def test_lock_prevents_concurrent(self):
-        async def body(store):
-            b = MegaRenamerBot(store, OWNER)
-            await store.update_user(OWNER, prefix=P)
-            gate = asyncio.Event()
-            inst = self._client(fake_tree(), [])
-
-            async def slow_login(*a):
-                await gate.wait()
-            inst.login = slow_login
-            with patch.object(botmod, "MegaClient", return_value=inst):
-                u1, c1, s1, _ = mk_update(OWNER, "/rename", ["a@b.c", "pw"])
-                t1 = asyncio.create_task(b.rename(u1, c1))
-                await asyncio.sleep(0.05)
-                u2, c2, s2, _ = mk_update(OWNER, "/rename", ["a@b.c", "pw"])
-                await b.rename(u2, c2)
-                assert "already running" in s2[0].text
-                gate.set()
-                await t1
+            fake_mega.login_gate = asyncio.Event()
+            u1, c1, s1, _ = mk_update(OWNER, "/rename", ["a@b.c", "pw"])
+            t1 = asyncio.create_task(b.rename(u1, c1))
+            await asyncio.sleep(0.05)
+            u2, c2, s2, _ = mk_update(OWNER, "/rename", ["a@b.c", "pw"])
+            await b.rename(u2, c2)
+            assert "already running" in s2[0].text
+            fake_mega.login_gate.set()
+            await t1
             assert s1[0].edits[-1].startswith("✅")
         run(body)
 
-    def test_progress_edits(self):
+    def test_progress_edits(self, fake_mega):
         async def body(store):
             b = MegaRenamerBot(store, OWNER)
             await store.update_user(OWNER, prefix=P)
-            inst = self._client(fake_tree(), [])
-
-            async def rename_many(items, on_progress=None):
-                await on_progress(1, 2)
-                return list(items), 0
-            inst.rename_many = rename_many
-            with patch.object(botmod, "MegaClient", return_value=inst):
-                upd, ctx, sent, _ = mk_update(OWNER, "/rename", ["a@b.c", "pw"])
-                await b.rename(upd, ctx)
+            fake_mega.progress = True
+            upd, ctx, sent, _ = mk_update(OWNER, "/rename", ["a@b.c", "pw"])
+            await b.rename(upd, ctx)
             edits = sent[0].edits
             assert any("Reading your cloud drive" in e for e in edits)
             assert any("0/2 items" in e for e in edits)
             assert any("50%" in e and "1/2 items" in e for e in edits)
+        run(body)
+
+
+# ---------- iteration_2 fixes ----------
+class TestIter2Fixes:
+    def test_new_name_no_ext_for_digits(self):
+        assert new_name("Movie.2024", P, False) == P
+        assert new_name("Movie.2024.mkv", P, False) == "@FreeDish1 [TG].mkv"
+        assert new_name("a.mp4", P, False) == "@FreeDish1 [TG].mp4"
+
+    def test_target_id_args_first(self):
+        b = MegaRenamerBot(None, OWNER)
+        upd, ctx, _, _ = mk_update(OWNER, "/auth 999", ["999"], reply_from=555)
+        assert b.target_id(upd, ctx) == 999
+
+    def test_target_id_reply_to_bot_parses_id(self):
+        b = MegaRenamerBot(None, OWNER)
+        reply = SimpleNamespace(from_user=SimpleNamespace(id=1, is_bot=True),
+                                text="🔔 Access request\n👤 X (@x)\n🆔 7654321")
+        upd, ctx, _, _ = mk_update(OWNER, "/auth", [], reply_from=reply)
+        assert b.target_id(upd, ctx) == 7654321
+        reply.text = "no id here"
+        assert b.target_id(upd, ctx) is None
+
+    def test_target_id_reply_to_user(self):
+        b = MegaRenamerBot(None, OWNER)
+        upd, ctx, _, _ = mk_update(OWNER, "/auth", [], reply_from=555)
+        assert b.target_id(upd, ctx) == 555
+
+    def test_notify_throttle(self):
+        async def body(store):
+            b = MegaRenamerBot(store, OWNER)
+            upd, ctx, sent, tgbot = mk_update(321, "/prefix @x")
+            await b.guard(b.prefix)(upd, ctx)
+            await b.guard(b.prefix)(upd, ctx)
+            await b.guard(b.prefix)(upd, ctx)
+            assert tgbot.send_message.await_count == 1
+            assert sum("Access denied" in m.text for m in sent) == 3
+            b.notified[321] -= 601
+            await b.guard(b.prefix)(upd, ctx)
+            assert tgbot.send_message.await_count == 2
+        run(body)
+
+    def test_users_chunking(self):
+        async def body(store):
+            b = MegaRenamerBot(store, OWNER)
+            for i in range(300):
+                await store.update_user(10_000_000 + i, authorized=True, username="u" * 60)
+            upd, ctx, sent, _ = mk_update(OWNER)
+            await b.users(upd, ctx)
+            assert len(sent) > 1
+            assert all(len(m.text) < 4096 for m in sent)
+            assert sum(m.text.count("• <code>") for m in sent) == 300
         run(body)
 
 
@@ -419,4 +652,4 @@ class TestAPI:
 
     def test_commands(self):
         cmds = {c["command"] for c in requests.get(f"{BASE_URL}/api/commands", timeout=20).json()}
-        assert {"auth", "unauth", "users", "stats", "prefix", "rename"} <= cmds
+        assert {"auth", "unauth", "users", "stats", "prefix", "rename", "login", "logout"} <= cmds

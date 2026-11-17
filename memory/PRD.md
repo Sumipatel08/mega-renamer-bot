@@ -17,3 +17,10 @@
 ## Update (Nov 2026) — simplified per user
 - Bot reduced to: /prefix <text>, /rename email password [2fa] (whole Cloud Drive, credentials never stored), /folder toggle, /swap toggle (replace old @tag/[tag] prefixes), /settings
 - Removed sessions/undo/regex/etc. Skips files already prefixed.
+
+## Update 2 (Nov 2026)
+- Rename now replaces whole name: Movie.Hindi.720p.mkv -> "<prefix>.mkv"; swap mode keeps old name after prefix
+- Owner access control (OWNER_ID=8712354210): /auth, /unauth, /users, /stats, Authorize button on access requests (throttled)
+- Account-lock fix: /login once -> Fernet-encrypted session reused by /rename; 120s cooldown after failed login; /logout closes MEGA session
+- Live progress bar, /settings inline toggles, per-user lock, generic error handling
+- Tests: 48 passing (iteration_3)
