@@ -21,7 +21,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 client = AsyncIOMotorClient(os.environ["MONGO_URL"])
 db = client[os.environ["DB_NAME"]]
-store = Store(db)
+store = Store(db, os.environ["SESSION_SECRET"])
 state = {"running": False, "username": None, "started_at": None, "error": None}
 
 

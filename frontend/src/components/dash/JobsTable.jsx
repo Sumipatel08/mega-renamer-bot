@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Search } from "lucide-react";
 
-const MODES = ["all", "prefix", "suffix", "replace", "remove", "regex", "number", "case", "undo"];
+const MODES = ["all", "replace", "swap"];
 const STATUS_COLOR = { done: "text-emerald-400 bg-emerald-400/10", partial: "text-amber-400 bg-amber-400/10", failed: "text-red-400 bg-red-400/10" };
 
 export default function JobsTable({ jobs }) {

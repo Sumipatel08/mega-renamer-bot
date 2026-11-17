@@ -10,6 +10,7 @@ const TABS = {
   ],
   env: [
     "TELEGRAM_BOT_TOKEN=<from @BotFather>",
+    "OWNER_ID=<your Telegram user id>",
     "MONGO_URL=mongodb://localhost:27017",
     "DB_NAME=megabot",
     

@@ -14,7 +14,7 @@ from .crypto import (
 API_URL = "https://g.api.mega.co.nz/cs"
 ERRORS = {
     -2: "Invalid arguments", -3: "Server busy, try again", -4: "Rate limited", -9: "Not found / wrong email or password",
-    -11: "Access denied", -15: "Session expired, please /login again", -16: "Account blocked",
+    -11: "Access denied", -15: "Session expired, please try again", -16: "Account blocked",
     -17: "Over quota", -26: "Two-factor code required",
 }
 

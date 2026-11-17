@@ -1,0 +1,41 @@
+{
+  "summary": "Tested the simplified MEGA renamer bot. Ran 31 pytest tests (27 new in tests/test_megabot_handlers.py plus the 4 existing ones) and all 31 passed. The new tests call the handlers with mocked Update/Context objects and a real Store on throwaway test_megabot_<rand> databases, which are dropped after each test. Covered: access control (denied message, owner notify with an auth:<id> button, /auth by id and by reply, /unauth, owner-only commands /auth /unauth /users /stats), toggle callbacks and commands, on_auth_button being owner-only, new_name() replace/swap/folder/no-extension/already-renamed, walk() through nested folders, run_rename with a mocked MegaClient (progress edits, final summary format, MegaError -9 shows ❌, per-user lock), rename_many (batches of 250/250/100, retry on -3 per item, failure counting, progress callbacks), a real MEGA login with fake credentials (returned -9) and the public API. The frontend dashboard renders, and the Authorized users card shows 0 with '2 seen total'.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "bot.target_id (/auth, /unauth)", "issue": "Replying to a message is checked before args, so the reply target wins. If the owner replies '/auth' to the bot's own 'Access request' message, reply_to_message.from_user is the bot, so the bot's ID gets authorized instead of the requesting user (and '/auth 123' sent as a reply also ignores 123). Fix: use args first, and when the reply author is a bot, parse the ID from the <code> in the replied text (or ignore the reply)."},
+      {"endpoint": "bot.run_rename", "issue": "Only MegaError is caught. Any other exception (KeyError, ValueError, crypto or decode failure, a Telegram error during an edit) bubbles up to on_error and the status message stays stuck at '🔐 Logging in to MEGA…' with no ❌ for the user. Reproduced in test_rename_unexpected_exception_leaves_status. Add a generic except that edits the status to '❌ Unexpected error' and logs it."},
+      {"endpoint": "client.ERRORS[-15]", "issue": "The message says 'please /login again', but the bot no longer has a /login command."},
+      {"endpoint": "bot.allowed", "issue": "Every command from an unauthorized user sends the owner a new 'Access request' message, so one user can flood the owner. Consider throttling (e.g. notify once per user per N minutes, or only if not already notified)."},
+      {"endpoint": "bot.users", "issue": "Lists up to 100 users in one message with no length check. This can go over Telegram's 4096-character limit (BadRequest)."},
+      {"endpoint": "new_name EXT regex", "issue": "Short trailing dot-segments are treated as extensions. For example 'Movie.2024' (no real extension) becomes '@FreeDish1 [TG].2024'. Edge case only."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Dashboard stat cards", "issues": ["The 'Rename Jobs' subtext still says 'excluding undo', but undo no longer exists", "The old job row shows mode 'prefix'; new jobs log 'replace'/'swap', and the mode filter options may be outdated"]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/test_megabot_handlers.py", "/app/backend/tests/test_megabot.py", "/app/test_reports/pytest/pytest_results.xml"],
+  "action_items": [
+    "Fix target_id so '/auth' sent as a reply to the bot's Access request message does not authorize the bot itself (use args first; when the reply is from a bot, parse the ID from the text)",
+    "Wrap run_rename in a generic except so users always get a ❌ message instead of a stuck 'Logging in…'",
+    "Update the -15 error text (there is no /login command any more)",
+    "Throttle owner access-request notifications per user",
+    "Chunk or truncate the /users output to stay under 4096 characters",
+    "Remove the 'excluding undo' text and check the mode filter options on the dashboard"
+  ],
+  "critical_code_review_comments": [
+    "target_id puts reply before args, so the bot's ID gets authorized when the owner replies to the bot's notification (a realistic owner workflow)",
+    "run_rename has no catch-all error handling, so the status message can freeze",
+    "If many unauthorized users message the bot, owner notifications can hit Telegram rate limits"
+  ],
+  "updated_files": ["/app/backend/tests/test_megabot_handlers.py"],
+  "success_rate": {"backend": "100% (31/31 tests; 6 minor logic issues found in code review)", "frontend": "100% (dashboard renders, stat-card-active-users present)"},
+  "seed_data_creation": "None in the app DB. Tests use temporary test_megabot_<rand> Mongo databases, which are dropped afterwards.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Run: cd /app/backend && python -m pytest tests/ -n 0 -q. The handler tests mock Update/Context (see mk_update) and patch megabot.bot.MegaClient. pytest-asyncio is not installed, so tests use asyncio.run. The real MEGA login with fake credentials takes about 5s and returns -9. Do not start another Telegram poller."
+}

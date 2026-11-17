@@ -6,7 +6,7 @@ export default function StatsGrid({ stats }) {
   const cards = [
     { id: "active-users", title: "Authorized users", value: fmt(stats?.authorized), sub: `${fmt(stats?.users)} seen total`, Icon: Users, accent: "#06B6D4" },
     { id: "total-renamed", title: "Files renamed", value: fmt(stats?.renamed), sub: `${fmt(stats?.failed)} failed`, Icon: FileCheck, accent: "#E11D48" },
-    { id: "total-jobs", title: "Rename jobs", value: fmt(stats?.jobs), sub: "excluding undo", Icon: FolderSync, accent: "#F59E0B" },
+    { id: "total-jobs", title: "Rename jobs", value: fmt(stats?.jobs), sub: "all time", Icon: FolderSync, accent: "#F59E0B" },
     { id: "avg-speed", title: "Avg speed", value: `${stats?.avg_speed ?? 0}`, unit: "files/s", sub: `peak ${stats?.max_speed ?? 0} f/s`, Icon: Zap, accent: "#10B981" },
   ];
   return (

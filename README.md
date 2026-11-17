@@ -4,9 +4,11 @@ A fast Telegram bot for bulk renaming files in your MEGA.nz cloud. You log in wi
 
 ## How it works
 ```
+You:  /login you@mail.com yourpassword      (only once)
+Bot:  ✅ Logged in. Session saved
 You:  /prefix @FreeDish1 [TG]
 Bot:  ✅ Prefix updated to: @FreeDish1 [TG]
-You:  /rename you@mail.com yourpassword
+You:  /rename
 Bot:  ⚡ Renaming… ▰▰▰▰▰▰▱▱▱▱▱▱ 50%   (live progress)
 Bot:  ✅ Renamed 235 items
       🔤 Prefix: @FreeDish1 [TG]
@@ -20,7 +22,9 @@ Bot:  ✅ Renamed 235 items
 | Command | Effect |
 |---|---|
 | `/prefix <text>` | Saves your prefix |
-| `/rename email password [2fa]` | Logs in and renames every file in your Cloud Drive. The bot deletes your message right away, and nothing is stored. |
+| `/login email password [2fa]` | Logs in **once** and saves an encrypted session. The bot deletes your message right away. |
+| `/rename` | Renames every file in your Cloud Drive using the saved session, with no new login |
+| `/logout` | Closes the MEGA session and deletes it |
 | `/settings` | Settings panel with tap buttons |
 | `/folder` | Turns folder renaming on or off |
 | `/swap` | Keeps the old name after the prefix (`@FreeDish1 [TG] Movie.mkv`) |
@@ -35,6 +39,14 @@ Bot:  ✅ Renamed 235 items
 | `/stats` | Shows bot statistics |
 
 When an unauthorized user tries the bot, the owner gets an access request with an **✅ Authorize** button.
+
+### Keeping your MEGA account safe from "malicious login" locks
+MEGA locks an account when it sees many fresh logins, especially from servers in another country. To reduce this, the bot:
+- logs in **once** with `/login` and reuses the saved session for every `/rename`, so MEGA sees a single login.
+- waits 2 minutes after a failed login before it tries again, so wrong passwords never spam MEGA.
+- closes the session properly on `/logout`.
+
+Tips: host the bot on a VPS in the **same country you normally use MEGA from**, don't log in from many bots at once, and turn on 2FA (then send `/login email password 123456`).
 
 **Why it's fast:** it uses its own async MEGA client, sends renames in batches of 250 with 6 batches in parallel, and solves MEGA's login security puzzle automatically.
 
@@ -74,7 +86,7 @@ Run **only one** poller per bot token. If you run `python -m megabot` somewhere 
 1. Create a bot with [@BotFather](https://t.me/BotFather) using `/newbot` and copy the token.
 2. Get MongoDB, either a free MongoDB Atlas cluster or the `mongo` service in docker-compose.
 3. Deploy `backend/Dockerfile` as a worker on a VPS, Railway, Render or Fly.io. No public port is needed.
-4. Set the env vars: `TELEGRAM_BOT_TOKEN`, `OWNER_ID`, `MONGO_URL`, `DB_NAME`.
+4. Set the env vars: `TELEGRAM_BOT_TOKEN`, `OWNER_ID`, `SESSION_SECRET`, `MONGO_URL`, `DB_NAME`.
 
 ## Tests
 ```bash

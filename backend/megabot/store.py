@@ -1,5 +1,8 @@
+import json
 import uuid
 from datetime import datetime, timezone
+
+from cryptography.fernet import Fernet, InvalidToken
 
 
 
@@ -8,10 +11,11 @@ def now_iso():
 
 
 class Store:
-    """MongoDB persistence for per-user settings, jobs and logs. MEGA credentials are never stored."""
+    """MongoDB persistence for per-user settings, jobs and logs. Passwords are never stored; MEGA sessions are Fernet-encrypted."""
 
-    def __init__(self, db):
+    def __init__(self, db, secret):
         self.db = db
+        self.fernet = Fernet(secret.encode())
 
     async def ensure_indexes(self):
         await self.db.bot_users.create_index("tg_id", unique=True)
@@ -28,13 +32,26 @@ class Store:
             {"tg_id": tg_id}, {"$set": fields, "$setOnInsert": {"created_at": now_iso()}}, upsert=True
         )
 
+    async def save_session(self, tg_id, email, client):
+        blob = json.dumps({"sid": client.sid, "mk": client.master_key, "uh": client.user_handle})
+        await self.update_user(tg_id, email=email, session=self.fernet.encrypt(blob.encode()).decode())
+
+    def decode_session(self, user):
+        try:
+            return json.loads(self.fernet.decrypt(user["session"].encode()))
+        except (InvalidToken, KeyError, TypeError, AttributeError):
+            return None
+
+    async def logout(self, tg_id):
+        await self.db.bot_users.update_one({"tg_id": tg_id}, {"$unset": {"session": "", "email": ""}})
+
     async def add_job(self, doc):
         doc = dict(doc, id=str(uuid.uuid4()), created_at=now_iso())
         await self.db.rename_jobs.insert_one(dict(doc))
         return doc
 
     async def authorized_users(self):
-        return await self.db.bot_users.find({"authorized": True}, {"_id": 0}).sort("updated_at", -1).to_list(1000)
+        return await self.db.bot_users.find({"authorized": True}, {"_id": 0, "session": 0}).sort("updated_at", -1).to_list(1000)
 
     async def stats(self):
         agg = await self.db.rename_jobs.aggregate([
