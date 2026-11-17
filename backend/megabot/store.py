@@ -33,5 +33,21 @@ class Store:
         await self.db.rename_jobs.insert_one(dict(doc))
         return doc
 
+    async def authorized_users(self):
+        return await self.db.bot_users.find({"authorized": True}, {"_id": 0}).sort("updated_at", -1).to_list(1000)
+
+    async def stats(self):
+        agg = await self.db.rename_jobs.aggregate([
+            {"$group": {"_id": None, "jobs": {"$sum": 1}, "renamed": {"$sum": "$ok"}, "failed": {"$sum": "$failed"},
+                        "avg_speed": {"$avg": "$speed"}, "max_speed": {"$max": "$speed"}}},
+        ]).to_list(1)
+        a = agg[0] if agg else {}
+        return {
+            "users": await self.db.bot_users.count_documents({}),
+            "authorized": await self.db.bot_users.count_documents({"authorized": True}),
+            "jobs": a.get("jobs", 0), "renamed": a.get("renamed", 0), "failed": a.get("failed", 0),
+            "avg_speed": round(a.get("avg_speed") or 0, 1), "max_speed": round(a.get("max_speed") or 0, 1),
+        }
+
     async def log(self, level, msg):
         await self.db.bot_logs.insert_one({"id": str(uuid.uuid4()), "ts": now_iso(), "level": level, "msg": msg})

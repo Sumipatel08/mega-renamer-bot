@@ -7,22 +7,34 @@ A fast Telegram bot for bulk renaming files in your MEGA.nz cloud. You log in wi
 You:  /prefix @FreeDish1 [TG]
 Bot:  ✅ Prefix updated to: @FreeDish1 [TG]
 You:  /rename you@mail.com yourpassword
+Bot:  ⚡ Renaming… ▰▰▰▰▰▰▱▱▱▱▱▱ 50%   (live progress)
 Bot:  ✅ Renamed 235 items
       🔤 Prefix: @FreeDish1 [TG]
       📂 Folder Rename: 🚫 Disabled
       🔁 Swap Mode: 🚫 Disabled
       ⏱️ 4.99s
 ```
+`Movie.Hindi.720p.mkv` ➜ `@FreeDish1 [TG].mkv`. The old name is removed and the extension is kept.
 
+### User commands (authorized users only)
 | Command | Effect |
 |---|---|
 | `/prefix <text>` | Saves your prefix |
-| `/rename email password [2fa]` | Logs in once and adds the prefix to every file in your whole Cloud Drive. The bot deletes your message right away. |
+| `/rename email password [2fa]` | Logs in and renames every file in your Cloud Drive. The bot deletes your message right away, and nothing is stored. |
+| `/settings` | Settings panel with tap buttons |
 | `/folder` | Turns folder renaming on or off |
-| `/swap` | Turns swap mode on or off. When on, old leading tags like `@OtherChannel` or `[HD]` are replaced with your prefix. |
-| `/settings` | Shows your current settings |
+| `/swap` | Keeps the old name after the prefix (`@FreeDish1 [TG] Movie.mkv`) |
+| `/id` | Shows your Telegram ID (works for everyone) |
 
-Files that already start with your prefix are skipped. Your email and password are never stored.
+### Owner commands (`OWNER_ID` in .env)
+| Command | Effect |
+|---|---|
+| `/auth <user_id>` or reply to a user with `/auth` | Allows a user |
+| `/unauth <user_id>` | Removes a user |
+| `/users` | Lists allowed users |
+| `/stats` | Shows bot statistics |
+
+When an unauthorized user tries the bot, the owner gets an access request with an **✅ Authorize** button.
 
 **Why it's fast:** it uses its own async MEGA client, sends renames in batches of 250 with 6 batches in parallel, and solves MEGA's login security puzzle automatically.
 
@@ -62,7 +74,7 @@ Run **only one** poller per bot token. If you run `python -m megabot` somewhere 
 1. Create a bot with [@BotFather](https://t.me/BotFather) using `/newbot` and copy the token.
 2. Get MongoDB, either a free MongoDB Atlas cluster or the `mongo` service in docker-compose.
 3. Deploy `backend/Dockerfile` as a worker on a VPS, Railway, Render or Fly.io. No public port is needed.
-4. Set the env vars: `TELEGRAM_BOT_TOKEN`, `MONGO_URL`, `DB_NAME`.
+4. Set the env vars: `TELEGRAM_BOT_TOKEN`, `OWNER_ID`, `MONGO_URL`, `DB_NAME`.
 
 ## Tests
 ```bash

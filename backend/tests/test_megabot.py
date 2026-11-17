@@ -15,13 +15,14 @@ def test_key_roundtrip():
     assert decrypt_key(encrypt_key(k, mk), mk) == k
 
 
-def test_prefix():
-    assert new_name("Movie.mkv", P, False) == "@FreeDish1 [TG] Movie.mkv"
-    assert new_name("@FreeDish1 [TG] Movie.mkv", P, False) is None
-    assert new_name("@Other [HD] Movie.mkv", P, False) == "@FreeDish1 [TG] @Other [HD] Movie.mkv"
+def test_replace_default():
+    assert new_name("Movie.Hindi.720p.mkv", P, False) == "@FreeDish1 [TG].mkv"
+    assert new_name("@FreeDish1 [TG].mkv", P, False) is None
+    assert new_name("README", P, False) == "@FreeDish1 [TG]"
+    assert new_name(".hidden", P, False) == "@FreeDish1 [TG]"
+    assert new_name("Season 1.2", P, False, is_file=False) == "@FreeDish1 [TG]"
 
 
-def test_swap():
-    assert new_name("@Other [HD] Movie.mkv", P, True) == "@FreeDish1 [TG] Movie.mkv"
-    assert new_name("@Other_ch - Movie.mkv", P, True) == "@FreeDish1 [TG] Movie.mkv"
+def test_swap_keeps_old_name():
     assert new_name("Movie.mkv", P, True) == "@FreeDish1 [TG] Movie.mkv"
+    assert new_name("@FreeDish1 [TG] Movie.mkv", P, True) is None

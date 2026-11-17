@@ -12,7 +12,7 @@ from starlette.middleware.cors import CORSMiddleware
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
 
-from megabot.bot import COMMANDS, build_application  # noqa: E402
+from megabot.bot import OWNER_COMMANDS, build_application, owner_from_env  # noqa: E402
 from megabot.store import Store  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
@@ -31,7 +31,7 @@ async def start_bot():
         state["error"] = "TELEGRAM_BOT_TOKEN not configured" if not token else "RUN_BOT disabled"
         return None
     try:
-        tg = build_application(token, store)
+        tg = build_application(token, store, owner_from_env())
         await tg.initialize()
         await tg.start()
         await tg.updater.start_polling(drop_pending_updates=True)
@@ -74,21 +74,7 @@ async def status():
 
 @api.get("/stats")
 async def stats():
-    agg = await db.rename_jobs.aggregate([
-        {"$match": {"mode": {"$ne": "undo"}}},
-        {"$group": {"_id": None, "jobs": {"$sum": 1}, "renamed": {"$sum": "$ok"}, "failed": {"$sum": "$failed"},
-                    "avg_speed": {"$avg": "$speed"}, "max_speed": {"$max": "$speed"}}},
-    ]).to_list(1)
-    a = agg[0] if agg else {}
-    return {
-        "users": await db.bot_users.count_documents({}),
-        "active_users": await db.bot_users.count_documents({"logged_in": True}),
-        "jobs": a.get("jobs", 0),
-        "renamed": a.get("renamed", 0),
-        "failed": a.get("failed", 0),
-        "avg_speed": round(a.get("avg_speed") or 0, 1),
-        "max_speed": round(a.get("max_speed") or 0, 1),
-    }
+    return await store.stats()
 
 
 @api.get("/jobs")
@@ -103,7 +89,7 @@ async def logs(limit: int = Query(100, ge=1, le=500)):
 
 @api.get("/commands")
 async def commands():
-    return [{"command": c, "description": d} for c, d in COMMANDS]
+    return [{"command": c, "description": d} for c, d in OWNER_COMMANDS]
 
 
 app.include_router(api)

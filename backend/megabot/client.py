@@ -201,38 +201,40 @@ class MegaClient:
             "i": self.req_id,
         }
 
-    async def rename_many(self, items, batch=250, concurrency=6):
+    async def rename_many(self, items, batch=250, concurrency=6, on_progress=None):
         """Rename many nodes using batched API calls in parallel. Returns (ok_items, failed_count)."""
         sem = asyncio.Semaphore(concurrency)
         ok, failed = [], 0
 
+        async def send(chunk):
+            try:
+                res = await self.request([self._rename_cmd(n, new) for n, new in chunk])
+            except MegaError as e:
+                if e.code == -15:
+                    raise
+                return [], len(chunk), []
+            good, bad, retry = [], 0, []
+            for item, r in zip(chunk, res):
+                if r == 0:
+                    good.append(item)
+                elif r in (-3, -4):
+                    retry.append(item)
+                else:
+                    bad += 1
+            return good, bad + max(0, len(chunk) - len(res)), retry
+
         async def run(chunk):
             nonlocal failed
             async with sem:
-                cmds = [self._rename_cmd(n, new) for n, new in chunk]
-                try:
-                    res = await self.request(cmds)
-                except MegaError as e:
-                    if e.code == -15:
-                        raise
-                    failed += len(chunk)
-                    return
-                retry = []
-                for (node, new), r in zip(chunk, res):
-                    if r == 0:
-                        ok.append((node, new))
-                    elif r in (-3, -4):
-                        retry.append((node, new))
-                    else:
-                        failed += 1
+                good, bad, retry = await send(chunk)
                 if retry:
                     await asyncio.sleep(1)
-                    res = await self.request([self._rename_cmd(n, new) for n, new in retry])
-                    for (node, new), r in zip(retry, res):
-                        if r == 0:
-                            ok.append((node, new))
-                        else:
-                            failed += 1
+                    g2, b2, r2 = await send(retry)
+                    good, bad = good + g2, bad + b2 + len(r2)
+                ok.extend(good)
+                failed += bad
+                if on_progress:
+                    await on_progress(len(ok) + failed, len(items))
 
         await asyncio.gather(*(run(items[i:i + batch]) for i in range(0, len(items), batch)))
         for node, new in ok:
