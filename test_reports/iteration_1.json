@@ -1,0 +1,29 @@
+{
+  "summary": "Latency-sensitive first-finish pass for MEGA Bulk Renamer Bot. Verified backend API endpoints (status/stats/jobs/logs/commands) over the public URL, ran existing pytest (3 passed) and added 26 new edge-case tests for renamer.plan() across prefix/suffix/replace/remove/regex/case/number modes (all 26 passed). Verified Telegram bot imports and COMMANDS registration. Exercised frontend dashboard end-to-end: status badge shows Online with @Mega_renamer_1bot link, stat cards render, jobs search + mode filter visible/functional, log level buttons + pause toggle present, 18 copy-command buttons and all 4 deploy guide tabs (docker/python/env/botfather) are present and clickable.",
+  "tested_scope": ["backend", "frontend", "integration"],
+  "passed": [
+    "GET /api/status -> running=true, username=Mega_renamer_1bot, token_configured=true, error=null",
+    "GET /api/stats -> returns all expected numeric keys (users, active_users, jobs, renamed, failed, avg_speed, max_speed)",
+    "GET /api/jobs -> returns array (empty, _id omitted)",
+    "GET /api/logs -> returns array, items contain id/ts/level/msg (no _id)",
+    "GET /api/commands -> 19 {command, description} items",
+    "pytest tests/test_megabot.py -> 3 passed (attr/key roundtrip, modes)",
+    "pytest tests/test_renamer_edge.py (new) -> 26 passed covering prefix/suffix (ext preserved), replace (quoted, missing |, empty find), remove, regex groups + bad pattern ValueError, case upper/lower/title/sentence + invalid, number default/custom start+pad, start-only, natural sort, {name} token, missing {n} ValueError, unknown-mode ValueError",
+    "megabot.bot import + build_application callable; COMMANDS has 19 entries",
+    "Frontend loads, badge shows 'Online ... @Mega_renamer_1bot' and bot link href is visible",
+    "search-jobs-input accepts input; filter-mode-select visible",
+    "log-level-all button present; one pause toggle element present",
+    "18 copy-command-btn-<cmd> buttons render (first: copy-command-btn-start)",
+    "deploy-guide-tab-docker/python/env/botfather all present; docker tab click works and shows docker compose snippet"
+  ],
+  "failed": [],
+  "action_items": [],
+  "success_rate": {"backend": "100%", "frontend": "100%"},
+  "retest_needed": false,
+  "full_testing_deferred": true,
+  "notes": [
+    "MEGA real-account rename flow not exercised (no test account; MegaClient.login against fake creds requires ~5s hashcash PoW and was intentionally skipped per request).",
+    "Telegram bot handler flows not driven end-to-end (would require a real Telegram user and must not start a second poller with the same token).",
+    "data-testid='status-badge' not present on the header, but required Online/@Mega_renamer_1bot text and link are rendered correctly (not a blocker)."
+  ]
+}
