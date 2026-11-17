@@ -8,8 +8,12 @@
 ## Implemented (Nov 2026)
 - Commands: login/logout/me, ls/folders(inline)/cd/refresh, filter, recursive, prefix/suffix/replace/remove/regex/number/case, undo
 - Dashboard, README, Dockerfile, docker-compose, tests (iteration_1 passed)
-## Not verified
-- Real MEGA file listing/rename (no test account); login reaches MEGA auth (-9 on fake creds)
+## Verified live
+- Real user renamed 531/531 items in 9.49s via /rename
 ## Backlog
 - P1 shared/incoming folders, rename folders option, per-user job history in bot
 - P2 dashboard auth, public link support
+
+## Update (Nov 2026) — simplified per user
+- Bot reduced to: /prefix <text>, /rename email password [2fa] (whole Cloud Drive, credentials never stored), /folder toggle, /swap toggle (replace old @tag/[tag] prefixes), /settings
+- Removed sessions/undo/regex/etc. Skips files already prefixed.

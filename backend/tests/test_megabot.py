@@ -1,5 +1,7 @@
+from megabot.bot import new_name
 from megabot.crypto import decrypt_attr, encrypt_attr, encrypt_key, decrypt_key
-from megabot.renamer import plan
+
+P = "@FreeDish1 [TG]"
 
 
 def test_attr_roundtrip():
@@ -13,13 +15,13 @@ def test_key_roundtrip():
     assert decrypt_key(encrypt_key(k, mk), mk) == k
 
 
-def test_modes():
-    names = ["b 10.mkv", "b 2.mkv", "readme"]
-    assert plan("prefix", "[HD] ", names)[0] == "[HD] b 10.mkv"
-    assert plan("suffix", "_x", names) == ["b 10_x.mkv", "b 2_x.mkv", "readme_x"]
-    assert plan("replace", "b | Show", names)[1] == "Show 2.mkv"
-    assert plan("remove", " ", names)[0] == "b10.mkv"
-    assert plan("regex", r"^b (\d+) | E\1", names)[0] == "E10.mkv"
-    assert plan("case", "upper", names)[0] == "B 10.mkv"
-    assert plan("number", "Ep {n}", names) == ["Ep 02.mkv", "Ep 01.mkv", "Ep 03"]
-    assert plan("number", "Ep {n} 5 3", names)[1] == "Ep 005.mkv"
+def test_prefix():
+    assert new_name("Movie.mkv", P, False) == "@FreeDish1 [TG] Movie.mkv"
+    assert new_name("@FreeDish1 [TG] Movie.mkv", P, False) is None
+    assert new_name("@Other [HD] Movie.mkv", P, False) == "@FreeDish1 [TG] @Other [HD] Movie.mkv"
+
+
+def test_swap():
+    assert new_name("@Other [HD] Movie.mkv", P, True) == "@FreeDish1 [TG] Movie.mkv"
+    assert new_name("@Other_ch - Movie.mkv", P, True) == "@FreeDish1 [TG] Movie.mkv"
+    assert new_name("Movie.mkv", P, True) == "@FreeDish1 [TG] Movie.mkv"

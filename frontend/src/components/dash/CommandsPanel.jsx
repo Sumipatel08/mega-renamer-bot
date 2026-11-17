@@ -11,7 +11,7 @@ export default function CommandsPanel({ commands }) {
   return (
     <section className="panel p-5" data-testid="bot-commands-panel">
       <h2 className="text-lg font-bold tracking-tight mb-1">Bot commands</h2>
-      <p className="text-xs text-slate-500 mb-4">Renames run instantly on the current folder. Use /undo to revert.</p>
+      <p className="text-xs text-slate-500 mb-4">Set a prefix once, then /rename renames everything in your MEGA.</p>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-[360px] overflow-y-auto scroll-thin pr-1">
         {commands.filter((c) => c.command !== "help").map(({ command, description }) => (
           <button key={command} onClick={() => copy(command)} data-testid={`copy-command-btn-${command}`}

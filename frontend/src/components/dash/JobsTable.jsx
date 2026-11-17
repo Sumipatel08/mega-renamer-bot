@@ -51,7 +51,7 @@ export default function JobsTable({ jobs }) {
         </table>
         {!rows.length && (
           <p className="text-center text-slate-500 text-sm py-12" data-testid="jobs-empty-state">
-            No rename jobs yet. Send <span className="mono text-rose-400">/login</span> to the bot and run your first rename.
+            No rename jobs yet. Send <span className="mono text-rose-400">/prefix</span> then <span className="mono text-rose-400">/rename email password</span> to the bot.
           </p>
         )}
       </div>
