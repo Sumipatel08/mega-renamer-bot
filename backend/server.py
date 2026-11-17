@@ -1,116 +1,116 @@
-import asyncio
-from contextlib import suppress
-from fastapi import FastAPI, APIRouter, Query
-from dotenv import load_dotenv
-from starlette.middleware.cors import CORSMiddleware
-from motor.motor_asyncio import AsyncIOMotorClient
-from pymongo import ASCENDING, DESCENDING, IndexModel
-import os
 import logging
-from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
-from typing import List
-import uuid
+import os
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 
+from dotenv import load_dotenv
+from fastapi import APIRouter, FastAPI, Query
+from motor.motor_asyncio import AsyncIOMotorClient
+from starlette.middleware.cors import CORSMiddleware
 
 ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / '.env')
+load_dotenv(ROOT_DIR / ".env")
 
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
-client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+from megabot.bot import COMMANDS, build_application  # noqa: E402
+from megabot.store import Store  # noqa: E402
 
-# One entry per collection: every field a route filters, sorts or dedupes on. Add the index in the same edit as the query.
-INDEXES: dict[str, list[IndexModel]] = {
-    "status_checks": [
-        IndexModel([("id", ASCENDING)], name="id", unique=True),
-        IndexModel([("timestamp", DESCENDING)], name="timestamp_desc"),
-    ],
-}
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
-
-async def ensure_indexes() -> None:
-    for collection, models in INDEXES.items():
-        for model in models:  # one at a time so a bad spec skips only itself
-            try:
-                await db[collection].create_indexes([model])
-            except Exception as exc:  # never block boot on an index; the log line names what to fix
-                logging.getLogger(__name__).error("ensure_indexes(%s.%s): %s", collection, model.document["name"], exc)
-
-# Create the main app without a prefix
-app = FastAPI()
-
-# Create a router with the /api prefix
-api_router = APIRouter(prefix="/api")
+client = AsyncIOMotorClient(os.environ["MONGO_URL"])
+db = client[os.environ["DB_NAME"]]
+store = Store(db, os.environ["SESSION_SECRET"])
+state = {"running": False, "username": None, "started_at": None, "error": None}
 
 
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")  # Ignore MongoDB's _id field
-    
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+async def start_bot():
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    if not token or os.environ.get("RUN_BOT", "true").lower() != "true":
+        state["error"] = "TELEGRAM_BOT_TOKEN not configured" if not token else "RUN_BOT disabled"
+        return None
+    try:
+        tg = build_application(token, store)
+        await tg.initialize()
+        await tg.start()
+        await tg.updater.start_polling(drop_pending_updates=True)
+        me = await tg.bot.get_me()
+        state.update(running=True, username=me.username, started_at=datetime.now(timezone.utc).isoformat(), error=None)
+        await store.log("INFO", f"Bot @{me.username} started polling")
+        return tg
+    except Exception as e:
+        state["error"] = str(e)
+        logger.exception("bot failed to start")
+        await store.log("ERROR", f"Bot failed to start: {e}")
+        return None
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
 
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
+@asynccontextmanager
+async def lifespan(_app):
+    await store.ensure_indexes()
+    tg = await start_bot()
+    yield
+    if tg:
+        await tg.updater.stop()
+        await tg.stop()
+        await tg.shutdown()
+    client.close()
+
+
+app = FastAPI(lifespan=lifespan)
+api = APIRouter(prefix="/api")
+
+
+@api.get("/")
 async def root():
-    return {"message": "Hello World"}
+    return {"message": "MEGA Bulk Renamer Bot API"}
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
-    
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
-    
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks(limit: int = Query(20, ge=1, le=100)):
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).sort("timestamp", -1).limit(limit).to_list(limit)
-    
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
-    
-    return status_checks
+@api.get("/status")
+async def status():
+    return dict(state, token_configured=bool(os.environ.get("TELEGRAM_BOT_TOKEN")))
 
-# Include the router in the main app
-app.include_router(api_router)
 
+@api.get("/stats")
+async def stats():
+    agg = await db.rename_jobs.aggregate([
+        {"$match": {"mode": {"$ne": "undo"}}},
+        {"$group": {"_id": None, "jobs": {"$sum": 1}, "renamed": {"$sum": "$ok"}, "failed": {"$sum": "$failed"},
+                    "avg_speed": {"$avg": "$speed"}, "max_speed": {"$max": "$speed"}}},
+    ]).to_list(1)
+    a = agg[0] if agg else {}
+    return {
+        "users": await db.bot_users.count_documents({}),
+        "active_users": await db.bot_users.count_documents({"logged_in": True}),
+        "jobs": a.get("jobs", 0),
+        "renamed": a.get("renamed", 0),
+        "failed": a.get("failed", 0),
+        "avg_speed": round(a.get("avg_speed") or 0, 1),
+        "max_speed": round(a.get("max_speed") or 0, 1),
+    }
+
+
+@api.get("/jobs")
+async def jobs(limit: int = Query(50, ge=1, le=200)):
+    return await db.rename_jobs.find({}, {"_id": 0, "undo": 0}).sort("created_at", -1).to_list(limit)
+
+
+@api.get("/logs")
+async def logs(limit: int = Query(100, ge=1, le=500)):
+    return await db.bot_logs.find({}, {"_id": 0}).sort("ts", -1).to_list(limit)
+
+
+@api.get("/commands")
+async def commands():
+    return [{"command": c, "description": d} for c, d in COMMANDS]
+
+
+app.include_router(api)
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+    allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
-
-@app.on_event("startup")
-async def start_index_build():
-    app.state.index_task = asyncio.create_task(ensure_indexes())  # background: a big index build must not block boot
-
-@app.on_event("shutdown")
-async def shutdown_db_client():
-    app.state.index_task.cancel()  # stop a build still running before its client closes
-    with suppress(asyncio.CancelledError):
-        await app.state.index_task
-    client.close()

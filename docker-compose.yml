@@ -1,0 +1,16 @@
+services:
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    volumes:
+      - mongo_data:/data/db
+  bot:
+    build: ./backend
+    restart: unless-stopped
+    env_file: ./backend/.env.example
+    environment:
+      MONGO_URL: mongodb://mongo:27017
+    depends_on:
+      - mongo
+volumes:
+  mongo_data:
