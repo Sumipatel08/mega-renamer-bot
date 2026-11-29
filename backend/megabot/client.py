@@ -210,7 +210,7 @@ class MegaClient:
             try:
                 res = await self.request([self._rename_cmd(n, new) for n, new in chunk])
             except MegaError:
-    raise
+            raise
             good, bad, retry = [], 0, []
             for item, r in zip(chunk, res):
                 if r == 0:
