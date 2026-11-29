@@ -201,7 +201,7 @@ class MegaClient:
             "i": self.req_id,
         }
 
-    async def rename_many(self, items, batch=250, concurrency=6, on_progress=None):
+    async def rename_many(self, items, batch=10, concurrency=1, on_progress=None):
         """Rename many nodes using batched API calls in parallel. Returns (ok_items, failed_count)."""
         sem = asyncio.Semaphore(concurrency)
         ok, failed = [], 0
