@@ -206,11 +206,12 @@ class MegaClient:
         sem = asyncio.Semaphore(concurrency)
         ok, failed = [], 0
 
-        async def send(chunk):
+                async def send(chunk):
             try:
                 res = await self.request([self._rename_cmd(n, new) for n, new in chunk])
             except MegaError:
-            raise
+                raise
+
             good, bad, retry = [], 0, []
             for item, r in zip(chunk, res):
                 if r == 0:
