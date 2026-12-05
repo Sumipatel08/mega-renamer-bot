@@ -13,6 +13,7 @@ from telegram.error import BadRequest
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 
 from .client import MegaClient, MegaError
+from .manager import MANAGER_COMMANDS, attach_manager
 
 log = logging.getLogger("megabot")
 ON, OFF = "✅ Enabled", "🚫 Disabled"
@@ -158,7 +159,7 @@ class MegaRenamerBot:
         return wrapped
 
     async def start(self, update: Update, ctx):
-        await self.send(update, HELP + (OWNER_HELP if self.is_owner(update) else ""))
+        await self.send(update, HELP + (OWNER_HELP + "\n/manager — manage accounts, folders and MEGA links" if self.is_owner(update) else ""))
 
     async def my_id(self, update: Update, ctx):
         await self.send(update, f"🆔 Your ID: <code>{update.effective_user.id}</code>")
@@ -209,7 +210,7 @@ class MegaRenamerBot:
         tg = update.effective_user
         await self.run_rename(update, ctx, u, tg)
 
-    async def run_rename(self, update, ctx, u, tg):
+    async def run_rename(self, update, ctx, u, tg, *, get_client=None, expire_session=None):
         prefix, folders, swap = u["prefix"], bool(u.get("folders")), bool(u.get("swap"))
         status = await self.send(update, "🔐 Connecting to MEGA…")
         t0 = time.perf_counter()
@@ -223,7 +224,7 @@ class MegaRenamerBot:
 
         client = None
         try:
-            client = await self.get_client(update, ctx, u)
+            client = await get_client() if get_client else await self.get_client(update, ctx, u)
             if not client:
                 await self.safe_edit(status, "⏳ Too many failed logins. Wait a couple of minutes before trying again (this protects your MEGA account).")
                 return
@@ -235,8 +236,12 @@ class MegaRenamerBot:
             ok, failed = await client.rename_many(items, on_progress=progress) if items else ([], 0)
         except MegaError as e:
             if e.code == -15 and (client or len(ctx.args) < 2):
-                await self.store.logout(tg.id)
-                await self.safe_edit(status, "❌ Your MEGA session expired. Log in again with /login <code>email password</code>")
+                if expire_session:
+                    await expire_session()
+                else:
+                    await self.store.logout(tg.id)
+                command = "/addaccount" if expire_session else "/login"
+                await self.safe_edit(status, f"❌ Your MEGA session expired. Log in again with {command} <code>email password [2fa]</code>")
             else:
                 await self.safe_edit(status, f"❌ {html.escape(str(e))}. Stopped. Check your drive; some changes may already have been applied.")
             await self.store.log("WARN", f"tg:{tg.id} rename failed ({e})")
@@ -258,6 +263,9 @@ class MegaRenamerBot:
 
     async def mega_login(self, tg_id, args):
         """Full login (rate-limited). Saves the session so MEGA sees a single login, not one per rename."""
+        return await self.authenticate(tg_id, args, save=lambda email, client: self.store.save_session(tg_id, email, client))
+
+    async def authenticate(self, tg_id, args, *, save):
         email = args[0].strip().lower()
         if time.time() < max(self.fail_until.get(tg_id, 0), self.fail_until.get(email, 0)):
             return None
@@ -268,7 +276,7 @@ class MegaRenamerBot:
             self.fail_until[email] = self.fail_until[tg_id] = time.time() + LOGIN_COOLDOWN
             await self.store.log("WARN", f"tg:{tg_id} MEGA login failed (code {e.code})")
             raise
-        await self.store.save_session(tg_id, email, client)
+        await save(email, client)
         await self.store.log("INFO", f"tg:{tg_id} logged in to MEGA (session saved)")
         return client
 
@@ -410,7 +418,7 @@ COMMANDS = [
     ("login", "Login to MEGA once"), ("prefix", "Set your prefix"), ("rename", "Rename everything"), ("logout", "Logout"), ("settings", "Settings panel"),
     ("folder", "Toggle folder rename"), ("swap", "Toggle keep-old-name mode"), ("id", "Show your ID"), ("start", "Help"),
 ]
-OWNER_COMMANDS = COMMANDS + [
+OWNER_COMMANDS = COMMANDS + list(MANAGER_COMMANDS.items()) + [
     ("auth", "Authorize a user"), ("unauth", "Remove a user"), ("users", "List users"), ("stats", "Bot stats"),
 ]
 
@@ -432,6 +440,7 @@ def build_application(token, store, owner_id):
         app.add_handler(CommandHandler(name, bot.guard(fn, owner_only=True)))
     app.add_handler(CallbackQueryHandler(bot.on_toggle, pattern=r"^toggle:(folders|swap)$"))
     app.add_handler(CallbackQueryHandler(bot.on_auth_button, pattern=r"^auth:\d+$"))
+    attach_manager(app, bot)
     app.add_error_handler(bot.on_error)
 
     async def post_init(application):

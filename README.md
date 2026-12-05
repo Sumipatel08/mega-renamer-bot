@@ -1,6 +1,42 @@
-# MEGA.nz Bulk Files Renamer — Telegram Bot
+<!-- coderabbit-ai-generated:v1 -->
 
-A fast Telegram bot for bulk renaming files in your MEGA.nz cloud. You log in with your existing MEGA account (you don't create a new one). The bot keeps an encrypted session token and never stores your password.
+<!-- coderabbit-ai-generated-section:v1:5421d53a5348309f21bfab8402d7c4b87c82a538bd4177e3c142bca366f0c6c3 -->
+
+# MEGA Unified Bot
+
+One Telegram bot for bulk renaming and for managing multiple MEGA accounts. Authorized users retain the Renamer commands and their own saved sessions. The owner can also manage accounts and files from a private chat.
+
+- Send `/manager` to open the account and folder menu. Add an account with `/addaccount email password [2fa]`, then use `/accounts` to select it.
+- Browse and select a save folder with `/folders`. Paste a file or folder MEGA link in the owner's private chat to copy it. Copied items include a share link when MEGA permits sharing.
+- Use `/search name` to find items and `/auto` to choose the account with the most available space for imports. File and folder actions include rename, move, share, and move to Rubbish Bin.
+- `/prefix` controls bulk rename. `/saveprefix` controls the prefix of newly imported folders. `/renameactive` bulk renames the selected Manager account; `/rename` still uses the normal Renamer session.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:7440a67ab5733e734a774e065af2ba06503d5a1ef706649f14c1d99b706e4270 -->
+
+- To copy a folder into a new account, set `/prefix your prefix`, send `/newjob`, then send one MEGA folder link. Use `/newaccount your@email.com password`, verify the email yourself on MEGA, and send `/verified`. The bot connects that account, copies the folder, adds the prefix, and returns a share link if each step succeeds.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:fab7eb891a01122ba32791e47523f1216747f951bb12cb935da5dc997aedd03a -->
+
+- Use `/jobsettings` to switch renaming of the main folder, subfolders and files on or off independently. Settings are saved and apply to the next new folder job; an already started job keeps its original choices. All three start ON. With all OFF, the folder is copied and shared without renaming, and a prefix is not required.
+- `/newjob all`, `/newjob files` and `/newjob root` remain available as one-job overrides. They do not change saved switches. Prefixing preserves each original name. Existing `/rename` and `/saveprefix` behavior is unchanged.
+
+<!-- /coderabbit-ai-generated:v1 -->
+- Signup credentials are held only in bot memory for up to 30 minutes and cleared after verification or `/cancelnewaccount`; they are not saved to MongoDB. The pending folder job expires after one hour and is lost if the bot restarts. If the account is verified but needs reconnecting before the job expires, use `/addaccount`; `/resumejob` retries the key setup when explicitly requested.
+- Signup requests are spaced by at least two minutes per process and are not retried automatically. If a request or a folder operation has an uncertain outcome, inspect the email and MEGA account before trying again.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+Both command sets share one Telegram poller and serialize work on the same MEGA account. The bot stores encrypted MEGA sessions, never passwords. Reconnect expired Manager sessions explicitly with `/addaccount`. If a copy fails or the response is uncertain, check the destination before trying again.
+
+### Existing data
+
+To retain the Renamer's sessions, settings and jobs, use its existing MongoDB database and `SESSION_SECRET`. The Manager reads its existing account and folder metadata when those collections are in the same database; it does not automatically import from another database or use old stored passwords. Reconnect each account explicitly. Reconnection removes the legacy password field for that account from the database in use.
+
+Based on `mega-renamer-bot` (`f4f490d`) and `Mega_handler` (`c26f3ab`).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## How it works
 ```
@@ -76,19 +112,35 @@ docker-compose.yml
 
 <!-- /coderabbit-ai-generated:v1 -->
 
-## Run locally
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:7fbcad63735ae2f5df211bfe793b10e5e5645956afd0ebd5eaeb7443b17a86a0 -->
+
+## Deploy on a Linux VPS
+
+Use one token from [BotFather](https://t.me/BotFather). Find your own Telegram user ID and set it as `OWNER_ID`. Generate a fresh Fernet key for a new database, or keep your current key if reusing the Renamer database.
+
+```bash
+cp backend/env.example backend/.env
+# Edit backend/.env to set TELEGRAM_BOT_TOKEN, OWNER_ID and SESSION_SECRET
+docker compose up -d --build
+docker compose logs -f bot
+```
+
+For a standalone installation with a running MongoDB instance:
+
 ```bash
 cd backend
-pip install "python-telegram-bot==21.6" pycryptodome httpx motor cryptography python-dotenv
-cp .env.example .env
+pip install -r requirements-bot.txt
+cp env.example .env
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+# Edit .env, including MONGO_URL and SESSION_SECRET, before starting
 python -m megabot
 ```
 
-## Docker
-```bash
-cp backend/.env.example backend/.env   # edit values
-docker compose up -d --build
-```
+Stop the old bot processes before starting the combined bot with an existing token.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Web dashboard (optional)
 `backend/server.py` runs the bot inside the API process and serves `/api/status`, `/api/stats`, `/api/jobs` and `/api/logs`. The React app in `frontend/` shows that data.

@@ -92,11 +92,13 @@ class MegaClient:
         self.seq = random.randint(0, 0xFFFFFFFF)
         self.req_id = "".join(random.choices(string.ascii_letters + string.digits, k=10))
 
-    async def request(self, cmds):
+    async def request(self, cmds, *, public_folder=None):
         headers = {"Content-Type": "application/json"}
         params = {"id": self.seq}
         self.seq += 1
-        if self.sid:
+        if public_folder is not None:
+            params["n"] = public_folder
+        elif self.sid:
             params["sid"] = self.sid
         try:
             r = await self.http.post(API_URL, params=params, json=cmds, headers=headers, timeout=90)

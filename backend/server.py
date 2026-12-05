@@ -39,6 +39,7 @@ async def start_bot():
             stack.enter_context(poller_lock(token))
             tg = build_application(token, store, owner_from_env())
             await tg.initialize()
+            await tg.post_init(tg)
             await tg.start()
             await tg.updater.start_polling(drop_pending_updates=True)
             me = await tg.bot.get_me()

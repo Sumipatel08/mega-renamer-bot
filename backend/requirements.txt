@@ -62,6 +62,7 @@ markdown-it-py==4.2.0
 MarkupSafe==3.0.4
 mccabe==0.7.0
 mdurl==0.1.2
+mega.py-v2==2.1.0
 motor==3.7.1
 multidict==7.2.1
 mypy==2.4.1
