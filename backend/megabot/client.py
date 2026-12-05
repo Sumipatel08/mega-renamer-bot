@@ -208,10 +208,12 @@ class MegaClient:
             "i": self.req_id,
         }
 
-    async def rename_many(self, items, batch=150, on_progress=None):
+    async def rename_many(self, items, batch=150, on_progress=None, cancel_event=None):
         """Send one batch at a time. Never replay an uncertain write."""
         ok, failed = [], 0
         for start in range(0, len(items), batch):
+            if cancel_event and cancel_event.is_set():
+                raise asyncio.CancelledError
             chunk = items[start:start + batch]
             results = await self.request([self._rename_cmd(n, new) for n, new in chunk])
             for (node, new), result in zip(chunk, results):
@@ -224,5 +226,13 @@ class MegaClient:
             if on_progress:
                 await on_progress(start + len(chunk), len(items))
             if start + len(chunk) < len(items):
-                await asyncio.sleep(1)
+                if cancel_event:
+                    try:
+                        await asyncio.wait_for(cancel_event.wait(), timeout=1)
+                    except asyncio.TimeoutError:
+                        pass
+                    else:
+                        raise asyncio.CancelledError
+                else:
+                    await asyncio.sleep(1)
         return ok, failed

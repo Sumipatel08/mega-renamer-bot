@@ -208,13 +208,15 @@ def test_public_folder_import_reuses_listing_and_encrypts_for_destination():
         def respond(req):
             cmd, = json.loads(req.content)
             calls.append(cmd["a"])
-            if cmd["a"] == "f":
+            if cmd["a"] == "f" and "n" in req.url.params:
                 assert req.url.params["n"] == public_handle
                 assert "sid" not in req.url.params
                 return httpx.Response(200, json=[{"f": [
                     {"t": 1, "h": "FOLDER01", "p": "", "k": f"{public_handle}:{a32_to_b64(encrypt_key(node_key, share_key))}",
                      "a": b64url_encode(encrypt_attr({"n": "Example folder"}, node_key))}
                 ]}])
+            if cmd["a"] == "f":
+                return httpx.Response(200, json=[{"f": [{"h": dest_handle, "t": 2}]}])
             assert cmd["a"] == "p" and cmd["t"] == dest_handle
             assert req.url.params["sid"] == "saved"
             assert cmd["n"][0]["k"] == a32_to_b64(encrypt_key(node_key, master_key))
@@ -230,7 +232,8 @@ def test_public_folder_import_reuses_listing_and_encrypts_for_destination():
     asyncio.run(flow())
 
 
-def test_signup_challenge_and_key_derivation():
+@pytest.mark.parametrize("padding", [b"", b"x" * 11])
+def test_signup_challenge_and_key_derivation(padding):
     import hashlib
     from megabot.crypto import b64_to_a32, b64url_decode, a32_to_bytes, decrypt_key, encrypt_key, bytes_to_a32
 
@@ -250,7 +253,7 @@ def test_signup_challenge_and_key_derivation():
                 ek = chosen["ek"]
                 mk = decrypt_key(b64_to_a32(chosen["up"]["k"]), ek)
                 challenge = bytes_to_a32(b"temporary-check!")
-                tsid = a32_to_bytes(challenge) + a32_to_bytes(encrypt_key(challenge, mk))
+                tsid = a32_to_bytes(challenge) + padding + a32_to_bytes(encrypt_key(challenge, mk))
                 return [{"k": chosen["up"]["k"], "tsid": b64url_encode(tsid)}]
             if cmd["a"] == "ug":
                 assert client.sid
@@ -384,7 +387,8 @@ def test_new_folder_job_targets_only_created_account_and_imported_tree(scope, re
                     return "copy"
                 raise AssertionError(fn)
 
-            async def share(acc, h):
+            async def share(acc, h, *, expected_count=None):
+                assert expected_count == 3
                 assert acc["email"] == "new@example.invalid" and h == "copy"
                 return "https://mega.nz/folder/NEW#synthetic"
 
@@ -459,9 +463,9 @@ def test_signup_key_setup_prepares_missing_keys_without_relogin():
 def test_folder_import_requires_unambiguous_copied_root():
     m = SimpleNamespace(
         master_key=[1, 2, 3, 4], request_id="id",
-        _api_request=lambda cmd: {"f": [{"h": "child", "p": "other"}]},
+        _api_request=lambda cmd: {"f": [{"h": "child", "p": "other"}]}, get_files=lambda: {},
     )
-    nodes = [{"h": "x", "p": "", "t": 1, "a": "attr", "key": [5, 6, 7, 8]}]
+    nodes = [{"h": "x", "p": "", "t": 1, "a": "attr", "_attrs": {"n": "Folder"}, "key": [5, 6, 7, 8]}]
     with pytest.raises(ValueError, match="exactly one"):
         ms.import_folder_link(m, "unused", "DEST", nodes, True)
 
@@ -623,7 +627,7 @@ def test_new_job_rename_switch_combinations(root, folders, files):
                     job_prefix="Channel" if expected else None, job_scope=flags,
                 )
             assert result is True
-            share.assert_awaited_once_with(acc, "copy")
+            share.assert_awaited_once_with(acc, "copy", expected_count=3)
             assert client.rename_many.await_count == (1 if expected else 0)
             assert client.fetch_tree.await_count == (1 if expected else 0)
         finally:
@@ -655,7 +659,7 @@ def test_job_settings_callback_routes_do_not_conflict_with_existing_buttons():
     async def check(store):
         app = build_application("1234:synthetic", store, OWNER)
         try:
-            for data in ("jobsettings", "jobtoggle:root", "jobtoggle:folders", "jobtoggle:files",
+            for data in ("jobsettings", "autocreatetoggle", "jobtoggle:root", "jobtoggle:folders", "jobtoggle:files",
                          "toggle:folders", "auth:12345", "o:one:folder"):
                 event = Update.de_json({
                     "update_id": 1,
@@ -694,5 +698,466 @@ def test_explicit_scope_is_a_one_job_override():
             assert await manager.job_settings() == {"root": False, "folders": True, "files": False}
         finally:
             manager.clear_folder_job()
+            await bot.http.aclose()
+    run(check)
+
+
+def test_mail_tm_inbox_creation_and_polling_without_network_retries():
+    from megabot import temporary_mail
+    from megabot.crypto import b64url_encode
+
+    async def flow():
+        code = b64url_encode(b"ConfirmCodeV2" + b"x" * 24)
+        msg_id = "a" * 24
+        calls = []
+        def respond(request):
+            calls.append(request)
+            assert request.url.host == "api.mail.tm"
+            if request.url.path == "/domains":
+                assert "authorization" not in request.headers
+                return httpx.Response(200, json={"hydra:member": [
+                    {"domain": "example.invalid", "isActive": True, "isPrivate": False}]})
+            if request.url.path == "/accounts":
+                assert "authorization" not in request.headers
+                assert json.loads(request.content)["address"].endswith("@example.invalid")
+                return httpx.Response(201, json={"id": "b" * 24})
+            if request.url.path == "/token":
+                assert "authorization" not in request.headers
+                return httpx.Response(200, json={"token": "SYNTHETIC.TOKEN"})
+            assert request.headers["authorization"] == "Bearer SYNTHETIC.TOKEN"
+            if request.url.path == "/messages":
+                if sum(r.url.path == "/messages" for r in calls) == 1:
+                    return httpx.Response(200, json={"hydra:member": []})
+                return httpx.Response(200, json={"hydra:member": [{"id": msg_id}]})
+            assert request.url.path == f"/messages/{msg_id}"
+            return httpx.Response(200, json={"html": [f'<a href="https://mega.nz/#confirm{code}">Verify</a>']})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            inbox = await temporary_mail.create_inbox(http)
+            result = await temporary_mail.wait_for_confirmation(http, inbox, attempts=3, interval=0)
+        assert inbox.email.endswith("@example.invalid") and result == code
+        assert [r.url.path for r in calls] == ["/domains", "/accounts", "/token", "/messages", "/messages", f"/messages/{msg_id}"]
+        assert "SYNTHETIC.TOKEN" not in repr(inbox)
+    asyncio.run(flow())
+
+
+def test_mail_tm_rejects_invalid_urls_and_stops_on_rate_limit():
+    from megabot import temporary_mail
+    from megabot.crypto import b64url_encode
+
+    code = b64url_encode(b"ConfirmCodeV2" + b"x" * 24)
+    message = {"html": [f'<a href="https://mega.nz.attacker.invalid/#confirm{code}">fake</a>',
+                        f'<a href="http://mega.nz/#confirm{code}">insecure</a>']}
+    assert temporary_mail.find_confirmation(message) is None
+
+    async def flow():
+        requests = []
+        def rate_limited(req):
+            requests.append(req)
+            return httpx.Response(429)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(rate_limited)) as http:
+            inbox = temporary_mail.Inbox("sample@example.invalid", "token", "a" * 24)
+            with pytest.raises(temporary_mail.TemporaryMailError):
+                await temporary_mail.wait_for_confirmation(http, inbox, attempts=5, interval=0)
+        assert len(requests) == 1
+    asyncio.run(flow())
+
+
+def test_signup_confirmation_uses_one_request_and_requires_expected_email():
+    from megabot.crypto import b64url_encode
+
+    async def flow():
+        client = SimpleNamespace(request=AsyncMock(return_value=[[b64url_encode(b"other@example.invalid"), "name", "USER", 2]]))
+        with pytest.raises(ValueError, match="did not match"):
+            await ms.confirm_signup(client, "SYNTHETIC", "owner@example.invalid")
+        client.request.assert_awaited_once_with([{"a": "ud2", "c": "SYNTHETIC"}])
+
+        client.request.reset_mock()
+        client.request.return_value = [[[b64url_encode(b"owner@example.invalid"), "name", "USER", 2]]]
+        await ms.confirm_signup(client, "SYNTHETIC", "owner@example.invalid")
+        client.request.assert_awaited_once()
+    asyncio.run(flow())
+
+
+def test_autocreate_owner_only_and_settings_persist():
+    async def check(store):
+        bot = MegaRenamerBot(store, OWNER)
+        manager = Manager(bot)
+        try:
+            req, ctx = update(owner=OWNER + 1, args=["on"])
+            await manager.guard(manager.cmd_autocreate)(req, ctx)
+            assert not (await manager.get_state()).get("auto_create", False)
+            req.message.reply_text.assert_awaited_once()
+
+            req, ctx = update(args=["on"])
+            await manager.guard(manager.cmd_autocreate)(req, ctx)
+            assert (await Manager(bot).get_state())["auto_create"] is True
+            assert "Passwords are not saved" in req.effective_chat.send_message.call_args.args[0]
+            req, ctx = update(args=["off"])
+            await manager.guard(manager.cmd_autocreate)(req, ctx)
+            assert (await manager.get_state())["auto_create"] is False
+        finally:
+            await bot.http.aclose()
+    run(check)
+
+
+def test_automatic_folder_creates_one_account_then_imports_and_shares():
+    from megabot import temporary_mail
+
+    async def check(store):
+        bot = MegaRenamerBot(store, OWNER)
+        manager = Manager(bot)
+        try:
+            await manager.set_state(auto_create=True, job_rename={"root": False, "folders": True, "files": True})
+            await store.update_user(OWNER, prefix="Channel")
+            saved = SimpleNamespace(sid="new-session", master_key=[1, 2, 3, 4], user_handle="u")
+            events, generated_passwords = [], []
+            async def signup(client, email, password, name):
+                events.append("signup")
+                generated_passwords.append(password)
+                assert email == "synthetic@example.invalid" and name == "synthetic"
+            async def confirm(client, code, email):
+                assert code == "code" and email == "synthetic@example.invalid"
+                events.append("confirm")
+            async def authenticate(uid, args, save):
+                events.append("login")
+                assert args[1] == generated_passwords[0]
+                await save(args[0], saved)
+                return saved
+            async def finish(req, url, *, account, job_prefix, job_scope, cancelled):
+                events.append("copy-rename-share")
+                assert account["email"] == "synthetic@example.invalid"
+                assert url.endswith("#key") and job_prefix == "Channel"
+                assert job_scope == {"root": False, "folders": True, "files": True}
+                assert not cancelled.is_set()
+                return True
+            req, ctx = update(message_text="https://mega.nz/folder/ABCDEFGH#key")
+            with patch.object(temporary_mail, "create_inbox", new=AsyncMock(return_value=temporary_mail.Inbox("synthetic@example.invalid", "token", "a" * 24))) as inbox, \
+                    patch.object(temporary_mail, "wait_for_confirmation", new=AsyncMock(return_value="code")), \
+                    patch.object(ms, "begin_signup", new=signup), patch.object(ms, "confirm_signup", new=confirm), \
+                    patch.object(ms, "ensure_signup_keys", new=AsyncMock()), patch.object(bot, "authenticate", new=authenticate), \
+                    patch.object(manager, "save_link", new=finish):
+                await manager.guard(manager.on_text)(req, ctx)
+                inbox.assert_awaited_once()
+            assert events == ["signup", "confirm", "login", "copy-rename-share"]
+            account = await store.db.mega_accounts.find_one({"email": "synthetic@example.invalid"})
+            assert store.decode_session(account)["sid"] == "new-session"
+            assert generated_passwords[0] not in str(account)
+            assert manager.auto_cancel is None and not bot.busy_accounts
+        finally:
+            await bot.http.aclose()
+    run(check)
+
+
+def test_auto_cancellation_interrupts_wait_and_does_not_login():
+    from megabot import temporary_mail
+
+    async def check(store):
+        bot = MegaRenamerBot(store, OWNER)
+        manager = Manager(bot)
+        waiting = asyncio.Event()
+        try:
+            await store.update_user(OWNER, prefix="Channel")
+            await manager.set_state(auto_create=True)
+            async def wait_for_mail(http, email, *, cancelled):
+                waiting.set()
+                await cancelled.wait()
+                raise asyncio.CancelledError
+            req, ctx = update(message_text="https://mega.nz/folder/ABCDEFGH#key")
+            with patch.object(temporary_mail, "create_inbox", new=AsyncMock(return_value=temporary_mail.Inbox("synthetic@example.invalid", "token", "a" * 24))), \
+                    patch.object(temporary_mail, "wait_for_confirmation", new=wait_for_mail), \
+                    patch.object(ms, "begin_signup", new=AsyncMock()), \
+                    patch.object(bot, "authenticate", new=AsyncMock()) as login:
+                task = asyncio.create_task(manager.guard(manager.on_text)(req, ctx))
+                await asyncio.wait_for(waiting.wait(), timeout=2)
+                cancel_req, cancel_ctx = update()
+                await manager.guard(manager.cmd_cancelauto)(cancel_req, cancel_ctx)
+                await asyncio.wait_for(task, timeout=2)
+                login.assert_not_awaited()
+                assert "stopped" in req.message.reply_text.return_value.edit_text.call_args.args[0]
+            assert not bot.busy_accounts and manager.auto_cancel is None
+        finally:
+            await bot.http.aclose()
+    run(check)
+
+
+def test_auto_stops_after_mail_service_failure_without_creating_an_account():
+    from megabot import temporary_mail
+
+    async def check(store):
+        bot = MegaRenamerBot(store, OWNER)
+        manager = Manager(bot)
+        try:
+            await store.update_user(OWNER, prefix="Channel")
+            await manager.set_state(auto_create=True)
+            req, ctx = update(message_text="https://mega.nz/folder/ABCDEFGH#one https://mega.nz/folder/IJKLMNOP#two")
+            with patch.object(temporary_mail, "create_inbox", new=AsyncMock(side_effect=temporary_mail.TemporaryMailError("down"))) as inbox, \
+                    patch.object(ms, "begin_signup", new=AsyncMock()) as signup:
+                await manager.guard(manager.on_text)(req, ctx)
+                inbox.assert_awaited_once()
+                signup.assert_not_awaited()
+                assert await store.db.mega_accounts.count_documents({}) == 0
+                assert "stopped" in req.message.reply_text.return_value.edit_text.call_args.args[0]
+        finally:
+            await bot.http.aclose()
+    run(check)
+
+
+def test_cancellation_stops_between_rename_batches_without_replay():
+    from megabot.client import Node
+
+    async def flow():
+        event = asyncio.Event()
+        client = MegaClient(None, master_key=[1, 2, 3, 4])
+        nodes = [(Node(f"file{i}", "parent", 0, f"{i}.txt", {"n": f"{i}.txt"},
+                       [1] * 8, [1] * 4), f"new{i}.txt") for i in range(3)]
+
+        async def first_request(commands):
+            event.set()
+            return [0]
+
+        client.request = AsyncMock(side_effect=first_request)
+        with pytest.raises(asyncio.CancelledError):
+            await client.rename_many(nodes, batch=1, cancel_event=event)
+        assert client.request.await_count == 1
+    asyncio.run(flow())
+
+
+def test_autocreate_cooldown_wait_is_cancellable():
+    async def check(store):
+        bot = MegaRenamerBot(store, OWNER)
+        manager = Manager(bot)
+        try:
+            await store.update_user(OWNER, prefix="Channel")
+            await manager.set_state(auto_create=True)
+            manager.signup_after = __import__("time").time() + 120
+            req, ctx = update(message_text="https://mega.nz/folder/ABCDEFGH#key")
+            with patch("megabot.temporary_mail.create_inbox", new=AsyncMock()) as inbox:
+                task = asyncio.create_task(manager.guard(manager.on_text)(req, ctx))
+                while manager.auto_cancel is None:
+                    await asyncio.sleep(0)
+                cancel_req, cancel_ctx = update()
+                await manager.guard(manager.cmd_cancelauto)(cancel_req, cancel_ctx)
+                await asyncio.wait_for(task, timeout=2)
+                inbox.assert_not_awaited()
+                assert "stopped" in req.message.reply_text.return_value.edit_text.call_args.args[0]
+        finally:
+            await bot.http.aclose()
+    run(check)
+
+
+def test_folder_export_includes_keys_for_all_descendants():
+    from Crypto.Cipher import AES
+    from mega.crypto import a32_to_str, base64_url_decode
+
+    share_key = b"S" * 16
+    nodes = {
+        "ROOTNODE": {"h": "ROOTNODE", "t": 1, "p": "DRIVEROOT", "key": [1, 2, 3, 4]},
+        "CHILDDIR": {"h": "CHILDDIR", "t": 1, "p": "ROOTNODE", "key": [5, 6, 7, 8]},
+        "FILE0001": {"h": "FILE0001", "t": 0, "p": "CHILDDIR", "key": [1, 2, 3, 4, 5, 6, 7, 8]},
+        "OUTSIDE1": {"h": "OUTSIDE1", "t": 0, "p": "DRIVEROOT", "key": [1] * 8},
+    }
+    requests = []
+    def request(cmd):
+        requests.append(cmd)
+        return "PUBLIC" if isinstance(cmd, dict) else {}
+    m = SimpleNamespace(get_files=lambda: nodes, master_key=[9, 8, 7, 6], request_id="test", _api_request=request)
+    ms.share_link(m, "ROOTNODE", b64url_encode(share_key), 3)
+    payload = requests[0][0]["cr"]
+    assert payload[0] == ["ROOTNODE"]
+    assert set(payload[1]) == {"ROOTNODE", "CHILDDIR", "FILE0001"}
+    triples = payload[2]
+    assert len(triples) == 9
+    cipher = AES.new(share_key, AES.MODE_ECB)
+    for i in range(0, len(triples), 3):
+        share_idx, node_idx, encrypted = triples[i:i + 3]
+        assert share_idx == 0
+        assert cipher.decrypt(base64_url_decode(encrypted)) == a32_to_str(nodes[payload[1][node_idx]]["key"])
+
+
+def test_folder_export_refuses_incomplete_tree_before_writing():
+    root = {"h": "ROOTNODE", "t": 1, "p": "DRIVEROOT", "key": [1, 2, 3, 4]}
+    m = SimpleNamespace(get_files=lambda: {"ROOTNODE": root}, master_key=[9, 8, 7, 6],
+                        request_id="test", _api_request=AsyncMock())
+    with pytest.raises(ValueError, match="incomplete"):
+        ms.share_link(m, "ROOTNODE", b64url_encode(b"S" * 16), 2)
+    m._api_request.assert_not_called()
+
+
+def test_public_folder_with_missing_key_stops_safely():
+    m = SimpleNamespace(api=lambda *args, **kwargs: {"f": [{"t": 1, "h": "MISSING", "p": "", "k": "", "a": "unused"}]})
+    with pytest.raises(ValueError, match="key is unavailable"):
+        ms.public_folder_nodes(m, "https://mega.nz/folder/PUBLIC01#" + a32_to_b64([1, 2, 3, 4]))
+
+
+def test_empty_copy_response_resolves_only_matching_complete_tree():
+    attrs_root = {"n": "Folder"}
+    attrs_child = {"n": "movie.mkv"}
+    nodes = [
+        {"h": "OLDROOT1", "p": "", "t": 1, "a": "root-attr", "_attrs": attrs_root, "key": [1, 2, 3, 4]},
+        {"h": "OLDFILE1", "p": "OLDROOT1", "t": 0, "a": "file-attr", "_attrs": attrs_child, "key": [1, 2, 3, 4, 5, 6, 7, 8]},
+    ]
+    before = {"DESTROOT": {"t": 2}}
+    after = {
+        **before,
+        "NEWROOT1": {"p": "DESTROOT", "t": 1, "a": attrs_root, "key": [1, 2, 3, 4]},
+        "NEWFILE1": {"p": "NEWROOT1", "t": 0, "a": attrs_child, "key": [1, 2, 3, 4, 5, 6, 7, 8]},
+    }
+    calls = []
+    def get_files():
+        calls.append("read")
+        return before if len(calls) == 1 else after
+    def request(cmd):
+        calls.append("write")
+        return []
+    m = SimpleNamespace(get_files=get_files, master_key=[9, 8, 7, 6], request_id="test", _api_request=request)
+    assert ms.import_folder_link(m, "unused", "DESTROOT", nodes, True) == "NEWROOT1"
+    assert calls == ["read", "write", "read"]
+
+
+def test_empty_copy_response_refuses_ambiguous_or_incomplete_result():
+    nodes = [{"h": "OLDROOT1", "p": "", "t": 1, "a": "attr", "_attrs": {"n": "Folder"}, "key": [1, 2, 3, 4]}]
+    root = {"p": "DESTROOT", "t": 1, "a": {"n": "Folder"}, "key": [1, 2, 3, 4]}
+    for after in ({"DESTROOT": {"t": 2}},
+                  {"DESTROOT": {"t": 2}, "NEWROOT1": root, "NEWROOT2": root}):
+        reads = iter([{"DESTROOT": {"t": 2}}, after])
+        calls = []
+        m = SimpleNamespace(get_files=lambda: next(reads), master_key=[9, 8, 7, 6], request_id="test",
+                            _api_request=lambda cmd: calls.append(cmd) or [])
+        with pytest.raises(ValueError, match="outcome is uncertain"):
+            ms.import_folder_link(m, "unused", "DESTROOT", nodes, True)
+        assert len(calls) == 1
+
+
+def test_auto_signup_stops_and_reports_mega_rate_limit():
+    from megabot import temporary_mail
+
+    async def check(store):
+        bot = MegaRenamerBot(store, OWNER)
+        manager = Manager(bot)
+        try:
+            await store.update_user(OWNER, prefix="Channel")
+            await manager.set_state(auto_create=True)
+            req, ctx = update(message_text="https://mega.nz/folder/ABCDEFGH#key")
+            inbox = temporary_mail.Inbox("synthetic@example.invalid", "token", "a" * 24)
+            with patch.object(temporary_mail, "create_inbox", new=AsyncMock(return_value=inbox)), \
+                    patch.object(ms, "begin_signup", new=AsyncMock(side_effect=MegaError(-4))) as signup, \
+                    patch.object(bot, "authenticate", new=AsyncMock()) as login:
+                await manager.guard(manager.on_text)(req, ctx)
+                assert "MEGA error -4" in req.message.reply_text.return_value.edit_text.call_args.args[0]
+                signup.assert_awaited_once()
+                login.assert_not_awaited()
+                assert not bot.busy_accounts
+        finally:
+            await bot.http.aclose()
+    run(check)
+
+
+def test_invalid_source_tree_does_not_issue_copy_request():
+    nodes = [
+        {"h": "ROOTONE1", "p": "", "t": 1, "a": "attr", "_attrs": {"n": "A"}, "key": [1, 2, 3, 4]},
+        {"h": "ROOTTWO2", "p": "", "t": 1, "a": "attr", "_attrs": {"n": "B"}, "key": [5, 6, 7, 8]},
+    ]
+    request = AsyncMock()
+    m = SimpleNamespace(master_key=[9, 8, 7, 6], request_id="test", _api_request=request)
+    with pytest.raises(ValueError, match="ambiguous"):
+        ms.import_folder_link(m, "unused", "DESTROOT", nodes, True)
+    request.assert_not_called()
+
+
+def test_automatic_folder_messages_are_queued_and_serialized():
+    async def check(store):
+        bot = MegaRenamerBot(store, OWNER)
+        manager = Manager(bot)
+        entered, release = asyncio.Event(), asyncio.Event()
+        calls = []
+        try:
+            await store.update_user(OWNER, prefix="Channel")
+            await manager.set_state(auto_create=True)
+
+            async def process(req, url, prefix, scope):
+                calls.append(url)
+                if len(calls) == 1:
+                    entered.set()
+                    await release.wait()
+                return True
+
+            first, ctx1 = update(message_text="https://mega.nz/folder/ABCDEFGH#one")
+            second, ctx2 = update(message_text="https://mega.nz/folder/IJKLMNOP#two")
+            with patch.object(manager, "auto_folder", new=process):
+                one = asyncio.create_task(manager.guard(manager.on_text)(first, ctx1))
+                await asyncio.wait_for(entered.wait(), 2)
+                two = asyncio.create_task(manager.guard(manager.on_text)(second, ctx2))
+                for _ in range(1000):
+                    if second.effective_chat.send_message.await_count:
+                        break
+                    await asyncio.sleep(0.001)
+                assert "queued" in second.effective_chat.send_message.call_args.args[0]
+                assert len(calls) == 1 and manager.auto_waiting == 1
+                release.set()
+                await asyncio.wait_for(asyncio.gather(one, two), 2)
+            assert calls == ["https://mega.nz/folder/ABCDEFGH#one", "https://mega.nz/folder/IJKLMNOP#two"]
+            assert manager.auto_waiting == 0
+        finally:
+            release.set()
+            await bot.http.aclose()
+    run(check)
+
+
+def test_queued_auto_link_is_not_processed_after_mode_stops():
+    async def check(store):
+        bot = MegaRenamerBot(store, OWNER)
+        manager = Manager(bot)
+        entered, release = asyncio.Event(), asyncio.Event()
+        calls = []
+        try:
+            await store.update_user(OWNER, prefix="Channel")
+            await manager.set_state(auto_create=True)
+            async def process(req, url, prefix, scope):
+                calls.append(url)
+                entered.set()
+                await release.wait()
+                await manager.set_state(auto_create=False)
+                return False
+
+            first, ctx1 = update(message_text="https://mega.nz/folder/ABCDEFGH#one")
+            second, ctx2 = update(message_text="https://mega.nz/folder/IJKLMNOP#two")
+            with patch.object(manager, "auto_folder", new=process), \
+                    patch.object(manager, "save_link", new=AsyncMock()) as legacy:
+                one = asyncio.create_task(manager.guard(manager.on_text)(first, ctx1))
+                await asyncio.wait_for(entered.wait(), 2)
+                two = asyncio.create_task(manager.guard(manager.on_text)(second, ctx2))
+                for _ in range(1000):
+                    if second.effective_chat.send_message.await_count:
+                        break
+                    await asyncio.sleep(0.001)
+                release.set()
+                await asyncio.wait_for(asyncio.gather(one, two), 2)
+                legacy.assert_not_awaited()
+            assert len(calls) == 1
+            assert "not processed" in second.effective_chat.send_message.call_args.args[0]
+            assert manager.auto_waiting == 0
+        finally:
+            release.set()
+            await bot.http.aclose()
+    run(check)
+
+
+def test_automatic_queue_limit_rejects_extra_link_without_starting_job():
+    async def check(store):
+        bot = MegaRenamerBot(store, OWNER)
+        manager = Manager(bot)
+        try:
+            await manager.set_state(auto_create=True)
+            await manager.lock.acquire()
+            manager.auto_waiting = 10
+            req, ctx = update(message_text="https://mega.nz/folder/ABCDEFGH#key")
+            with patch.object(manager, "auto_folder", new=AsyncMock()) as run_auto:
+                await manager.guard(manager.on_text)(req, ctx)
+                run_auto.assert_not_awaited()
+                assert "queue is full" in req.effective_chat.send_message.call_args.args[0]
+                assert manager.auto_waiting == 10
+        finally:
+            if manager.lock.locked():
+                manager.lock.release()
             await bot.http.aclose()
     run(check)

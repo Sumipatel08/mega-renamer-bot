@@ -1,6 +1,7 @@
 """Manager file operations from Mega_handler, using the Renamer request client."""
 import asyncio
 import hashlib
+import json
 import os
 import re
 
@@ -33,7 +34,7 @@ async def begin_signup(client, email, password, name):
         raise ValueError("MEGA did not provide a signup session")
     key = decrypt_key(b64_to_a32(result["k"]), ek)
     tsid = b64url_decode(result["tsid"])
-    if len(tsid) != 32 or a32_to_bytes(encrypt_key(bytes_to_a32(tsid[:16]), key)) != tsid[16:]:
+    if len(tsid) < 32 or a32_to_bytes(encrypt_key(bytes_to_a32(tsid[:16]), key)) != tsid[-16:]:
         raise ValueError("MEGA signup session validation failed")
     client.sid = result["tsid"]
     await client.request([{"a": "ug"}])
@@ -46,6 +47,25 @@ async def begin_signup(client, email, password, name):
         "k": a32_to_b64(encrypt_key(mk, bytes_to_a32(dk[:16]))), "v": 2,
     }])
 
+
+
+async def confirm_signup(client, code, expected_email):
+    """Use MEGA's verification command once and require the expected address."""
+    result, = await client.request([{"a": "ud2", "c": code}])
+    if isinstance(result, list):
+        nested = next((entry for entry in result if isinstance(entry, list)), None)
+        fields = nested if nested is not None else result
+    else:
+        raise ValueError("Invalid MEGA confirmation response")
+    if (len(fields) < 4 or not isinstance(fields[0], str)
+            or not isinstance(fields[2], str) or not fields[2] or fields[3] != 2):
+        raise ValueError("Invalid MEGA confirmation response")
+    try:
+        email = b64url_decode(fields[0]).decode("utf-8").lower()
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError("Invalid MEGA confirmation response") from exc
+    if email != expected_email.lower():
+        raise ValueError("Confirmation email did not match the created inbox")
 
 def _mpi(n):
     return n.bit_length().to_bytes(2, "big") + n.to_bytes((n.bit_length() + 7) // 8, "big")
@@ -132,9 +152,18 @@ def public_folder_nodes(m, url):
     data = m.api([{"a": "f", "c": 1, "r": 1}], public_folder=fh)
     nodes = []
     for n in data["f"]:
-        key = decrypt_key(base64_to_a32(n["k"].split("/")[0].split(":")[1]), folder_key)
-        attrs = decrypt_attr(base64_url_decode(n["a"]), _name_key(key)) or {}
-        nodes.append({**n, "key": key, "name": attrs.get("n", "?")})
+        raw_key = n.get("k")
+        if n.get("t") not in (0, 1) or not isinstance(raw_key, str) or not raw_key:
+            raise ValueError("A shared node key is unavailable")
+        key_part = raw_key.split("/")[0]
+        encoded = key_part.split(":", 1)[-1]
+        if not encoded:
+            raise ValueError("A shared node key is unavailable")
+        key = decrypt_key(base64_to_a32(encoded), folder_key)
+        attrs = decrypt_attr(base64_url_decode(n["a"]), _name_key(key))
+        if not attrs or "n" not in attrs:
+            raise ValueError("A shared node could not be decrypted")
+        nodes.append({**n, "key": key, "name": attrs["n"], "_attrs": attrs})
     return nodes
 
 
@@ -151,9 +180,65 @@ def folder_info(nodes):
     return {"name": root["name"], "size": sum(n.get("s", 0) for n in files), "files": len(files), "folders": len(ids)}
 
 
+def _tree_signature(nodes, root, *, public):
+    children = {}
+    for handle, node in nodes.items():
+        children.setdefault(node.get("p"), []).append(handle)
+    stack, seen, hashes = [(root, False)], set(), {}
+    while stack:
+        handle, ready = stack.pop()
+        node = nodes[handle]
+        if not ready:
+            if handle in seen:
+                raise ValueError("Invalid folder tree")
+            seen.add(handle)
+            stack.append((handle, True))
+            stack.extend((child, False) for child in children.get(handle, []))
+            continue
+        key = node.get("key")
+        attrs = node.get("_attrs") if public else node.get("a")
+        if not key or not isinstance(attrs, dict):
+            raise ValueError("Incomplete folder tree")
+        data = [node.get("t"), list(key), attrs, sorted(hashes[x] for x in children.get(handle, []))]
+        hashes[handle] = hashlib.sha256(json.dumps(
+            data, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        ).encode()).hexdigest()
+    return hashes[root], len(seen)
+
+
+def _source_tree_signature(nodes):
+    source = {node["h"]: node for node in nodes}
+    roots = [node["h"] for node in nodes if node.get("p") not in source]
+    if len(source) != len(nodes) or len(roots) != 1 or source[roots[0]].get("t") != 1:
+        raise ValueError("Source folder root is ambiguous")
+    signature, count = _tree_signature(source, roots[0], public=True)
+    if count != len(source):
+        raise ValueError("Source folder tree is incomplete")
+    return signature, count
+
+
+def _resolve_copied_root(m, dest, before, source_signature):
+    signature, count = source_signature
+    after = m.get_files()
+    candidates = []
+    for handle, node in after.items():
+        if handle in before or node.get("p") != dest or node.get("t") != 1:
+            continue
+        try:
+            actual, actual_count = _tree_signature(after, handle, public=False)
+        except (KeyError, ValueError, TypeError):
+            continue
+        if actual_count == count and actual == signature:
+            candidates.append(handle)
+    if len(candidates) != 1:
+        raise ValueError("MEGA copy outcome is uncertain; inspect the destination")
+    return candidates[0]
+
+
 def import_folder_link(m, url, dest=None, nodes=None, require_root=False):
     if nodes is None:
         nodes = public_folder_nodes(m, url)
+    source_signature = _source_tree_signature(nodes) if require_root else None
     ids = {n["h"] for n in nodes if n["t"] == 1}
     items = []
     for n in nodes:
@@ -161,11 +246,14 @@ def import_folder_link(m, url, dest=None, nodes=None, require_root=False):
         if n["p"] in ids:
             item["p"] = n["p"]
         items.append(item)
+    before = set(m.get_files()) if require_root else None
     dest = dest or m._root_node_id()
     res = m._api_request({"a": "p", "t": dest, "n": items, "v": 3, "i": m.request_id, "sm": 1})
     if isinstance(res, int) and res < 0:
         raise ValueError(f"MEGA error {res}")
     if require_root:
+        if res == []:
+            return _resolve_copied_root(m, dest, before, source_signature)
         roots = [node["h"] for node in res.get("f", []) if node.get("p") == dest] if isinstance(res, dict) else []
         if len(roots) != 1:
             raise ValueError("MEGA did not return exactly one copied root folder")
@@ -255,8 +343,9 @@ def move_node(m, handle, dest):
     m.move(handle, dest)
 
 
-def share_link(m, handle, known_key=None):
-    node = m.get_files()[handle]
+def share_link(m, handle, known_key=None, expected_count=None):
+    files = m.get_files()
+    node = files[handle]
     if node["t"] == 0:
         ph = m._api_request({"a": "l", "n": handle})
         return f"https://mega.nz/file/{ph}#{a32_to_base64(node['key'])}"
@@ -266,12 +355,34 @@ def share_link(m, handle, known_key=None):
         share_key = a32_to_str(node["shared_folder_key"])
     else:
         share_key = os.urandom(16)
+    children = {}
+    for h, item in files.items():
+        if item.get("t") in (0, 1):
+            children.setdefault(item.get("p"), []).append(h)
+    stack, ordered, seen = [handle], [], set()
+    while stack:
+        h = stack.pop()
+        if h in seen:
+            raise ValueError("Invalid folder tree")
+        seen.add(h)
+        item = files[h]
+        key = item.get("key")
+        if not key or len(key) != (8 if item["t"] == 0 else 4):
+            raise ValueError("A node key is unavailable")
+        ordered.append(h)
+        if item["t"] == 1:
+            stack.extend(children.get(h, []))
+    if expected_count is not None and len(ordered) != expected_count:
+        raise ValueError("The folder tree is incomplete")
+    cipher = AES.new(share_key, AES.MODE_ECB)
+    cr = []
+    for index, h in enumerate(ordered):
+        cr.extend([0, index, base64_url_encode(cipher.encrypt(a32_to_str(files[h]["key"])))])
     mk = AES.new(a32_to_str(m.master_key), AES.MODE_ECB)
-    enc_node_key = base64_url_encode(AES.new(share_key, AES.MODE_ECB).encrypt(a32_to_str(node["k"])))
     m._api_request([{
         "a": "s2", "n": handle, "s": [{"u": "EXP", "r": 0}], "i": m.request_id,
         "ok": base64_url_encode(mk.encrypt(share_key)), "ha": base64_url_encode(mk.encrypt(handle.encode() * 2)),
-        "cr": [[handle], [handle], [0, 0, enc_node_key]],
+        "cr": [[handle], ordered, cr],
     }])
     ph = m._api_request({"a": "l", "n": handle})
     return f"https://mega.nz/folder/{ph}#{base64_url_encode(share_key)}"

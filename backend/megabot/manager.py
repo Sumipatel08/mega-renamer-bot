@@ -1,6 +1,7 @@
 """Owner's account and file manager, adapted from Sumipatel08/Mega_handler."""
 import asyncio
 import random
+import secrets
 import time
 import uuid
 from datetime import datetime, timezone
@@ -11,6 +12,7 @@ from telegram.ext import CallbackQueryHandler, CommandHandler, ContextTypes, Mes
 from telegram.helpers import escape_markdown
 
 from . import manager_service as ms
+from . import temporary_mail
 from .client import MegaClient, MegaError
 
 
@@ -45,6 +47,8 @@ HELP = (
     "☁️ " + sb("MEGA MANAGER BOT") + " ☁️\n"
     "🔒 " + sb("Sirf aapke liye") + "\n\n"
     "🆕 /newjob ➥ naya account + folder copy aur rename\n"
+    "🤖 /autocreate on|off ➥ har folder link par naya account\n"
+    "⏹ /cancelauto ➥ current automatic job roko\n"
     "⚙️ /jobsettings ➥ main folder, subfolders aur files ON/OFF\n"
     "🔐 /newaccount `email password` ➥ apne email se account banao\n"
     "✅ /verified ➥ email verify hone par process shuru karo\n"
@@ -65,6 +69,7 @@ HELP = (
 START_KB = K([
     [B("👥 Accounts", callback_data="accs"), B("📂 Folders", callback_data="fo")],
     [B("⚙️ Job settings", callback_data="jobsettings"), B("🖼 Wallpaper", callback_data="wp")],
+    [B("🤖 Auto-create ON/OFF", callback_data="autocreatetoggle")],
 ])
 
 
@@ -121,6 +126,8 @@ class Manager:
         self.signup_after = 0
         self.folder_job = None
         self.folder_job_timer = None
+        self.auto_cancel = None
+        self.auto_waiting = 0
 
     def clear_signup(self):
         if self.signup_timer:
@@ -148,26 +155,47 @@ class Manager:
                 return
             if handler.__name__ in ("cmd_addaccount", "cmd_newaccount"):
                 await self.delete_credentials(update)
+            if handler.__name__ == "cmd_cancelauto":
+                await handler(update, ctx)
+                return
+            queued = False
             if self.lock.locked():
-                return await self.busy(update)
-            async with self.lock:
-                # A single command may touch multiple accounts (search, auto selection).
-                # Reserve all managed emails through the existing Renamer guard.
-                emails = {email.strip().lower() for email in await self.db.mega_accounts.distinct("email")}
-                if handler.__name__ in ("cmd_addaccount", "cmd_newaccount") and ctx.args:
-                    emails.add(ctx.args[0].strip().lower())
-                if handler.__name__ == "cmd_verified" and self.pending_signup:
-                    emails.add(self.pending_signup[0])
-                busy_accounts = self.renamer.busy_accounts
-                if emails & busy_accounts:
+                text = getattr(update.effective_message, "text", "") or ""
+                links = ms.LINK_RE.findall(text) if handler.__name__ == "on_text" else []
+                automatic = (await self.get_state()).get("auto_create", False) if links else False
+                if not automatic or self.folder_job or not all(ms.is_folder_link(url) for url in links):
                     return await self.busy(update)
-                busy_accounts.update(emails)
-                try:
-                    await handler(update, ctx)
-                except (MissingSession, MegaError) as error:
-                    await chat.send_message(describe(error))
-                finally:
-                    busy_accounts.difference_update(emails)
+                if self.auto_waiting >= 10:
+                    await chat.send_message("Automatic folder queue is full. Send this link later.")
+                    return
+                self.auto_waiting += 1
+                queued = True
+            try:
+                if queued:
+                    await chat.send_message("Folder link queued; it will be processed after the current job.")
+                async with self.lock:
+                    if queued and (not (await self.get_state()).get("auto_create", False) or self.folder_job):
+                        await chat.send_message("Queued folder was not processed because automatic mode stopped or another job started.")
+                        return
+                    # Reserve managed emails to avoid overlap with Renamer operations.
+                    emails = {email.strip().lower() for email in await self.db.mega_accounts.distinct("email")}
+                    if handler.__name__ in ("cmd_addaccount", "cmd_newaccount") and ctx.args:
+                        emails.add(ctx.args[0].strip().lower())
+                    if handler.__name__ == "cmd_verified" and self.pending_signup:
+                        emails.add(self.pending_signup[0])
+                    busy_accounts = self.renamer.busy_accounts
+                    if emails & busy_accounts:
+                        return await self.busy(update)
+                    busy_accounts.update(emails)
+                    try:
+                        await handler(update, ctx)
+                    except (MissingSession, MegaError) as error:
+                        await chat.send_message(describe(error))
+                    finally:
+                        busy_accounts.difference_update(emails)
+            finally:
+                if queued:
+                    self.auto_waiting -= 1
         return guarded
 
     @staticmethod
@@ -226,10 +254,13 @@ class Manager:
         acc = await self.get_account(s.get("active_account_id")) if s.get("active_account_id") else None
         return acc or await self.db.mega_accounts.find_one({}, {"_id": 0}, sort=[("created_at", 1)])
 
-    async def get_share_link(self, acc, handle):
+    async def get_share_link(self, acc, handle, *, expected_count=None):
         q = {"acc": acc["id"], "h": handle}
         doc = await self.db.share_keys.find_one(q)
-        link = await self.run(acc, ms.share_link, handle, doc["key"] if doc else None)
+        args = (handle, doc["key"] if doc else None)
+        if expected_count is not None:
+            args += (expected_count,)
+        link = await self.run(acc, ms.share_link, *args)
         if "/folder/" in link and not doc:
             await self.db.share_keys.update_one(q, {"$set": {**q, "key": link.split("#", 1)[1]}}, upsert=True)
         return link
@@ -397,6 +428,123 @@ class Manager:
             "New folder job: rename options. Tap to switch ON/OFF. Changes apply to the next job.",
             reply_markup=job_settings_keyboard(await self.job_settings()),
         )
+
+    async def cmd_autocreate(self, update, ctx):
+        if len(ctx.args) > 1 or (ctx.args and ctx.args[0].lower() not in ("on", "off")):
+            await update.effective_chat.send_message("Use /autocreate on or /autocreate off.")
+            return
+        active = ctx.args[0].lower() == "on" if ctx.args else not (await self.get_state()).get("auto_create", False)
+        await self.set_state(auto_create=active)
+        await update.effective_chat.send_message(self.autocreate_message(active))
+
+    @staticmethod
+    def autocreate_message(active):
+        if not active:
+            return "Auto-create OFF. Existing link handling is active."
+        return (
+            "Auto-create ON: each MEGA folder link starts one new account using a temporary mailbox from https://mail.tm. "
+            "Set /prefix and /jobsettings first. The email service can access verification messages. "
+            "Passwords are not saved; if the session expires, the account may be inaccessible. "
+            "MEGA may reject or lock accounts. Use /cancelauto to stop."
+        )
+
+    async def on_autocreate_toggle(self, update, ctx):
+        active = not (await self.get_state()).get("auto_create", False)
+        await self.set_state(auto_create=active)
+        await update.callback_query.answer("Auto-create ON" if active else "Auto-create OFF")
+        await update.effective_chat.send_message(self.autocreate_message(active))
+
+    async def cmd_cancelauto(self, update, ctx):
+        if self.auto_cancel:
+            self.auto_cancel.set()
+            await update.effective_chat.send_message("Cancellation requested. An in-flight request may finish first.")
+        else:
+            await update.effective_chat.send_message("No automatic job is running.")
+
+    async def _auto_wait(self, seconds):
+        if self.auto_cancel.is_set():
+            raise asyncio.CancelledError
+        if seconds <= 0:
+            return
+        try:
+            await asyncio.wait_for(self.auto_cancel.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            return
+        raise asyncio.CancelledError
+
+    async def auto_folder(self, update, url, prefix, scope):
+        self.auto_cancel = asyncio.Event()
+        status = None
+        email = None
+        reserved = False
+        try:
+            status = await update.message.reply_text("Automatic account setup shuru ho raha hai…")
+            delay = max(self.signup_after, self.renamer.fail_until.get(update.effective_user.id, 0)) - time.time()
+            if delay > 0:
+                await status.edit_text("Waiting between signup attempts…")
+                await self._auto_wait(delay)
+            await self._auto_wait(0)
+            inbox = await temporary_mail.create_inbox(self.renamer.http)
+            email = inbox.email
+            if email in self.renamer.busy_accounts or await self.db.mega_accounts.find_one({"email": email}):
+                raise temporary_mail.TemporaryMailError("Temporary address is already in use")
+            self.renamer.busy_accounts.add(email)
+            reserved = True
+            password = secrets.token_urlsafe(24)
+            await self._auto_wait(0)
+            self.signup_after = time.time() + 120
+            await ms.begin_signup(MegaClient(self.renamer.http), email, password, email.split("@", 1)[0])
+            await status.edit_text("MEGA verification email ka wait ho raha hai…")
+            code = await temporary_mail.wait_for_confirmation(self.renamer.http, inbox, cancelled=self.auto_cancel)
+            await self._auto_wait(0)
+            await ms.confirm_signup(MegaClient(self.renamer.http), code, email)
+            await self._auto_wait(0)
+            client = await self.renamer.authenticate(
+                update.effective_user.id, [email, password], save=self.save_account,
+            )
+            if not client:
+                raise temporary_mail.TemporaryMailError("MEGA login cooldown is active")
+            await self._auto_wait(0)
+            await ms.ensure_signup_keys(client)
+            account = await self.db.mega_accounts.find_one({"email": email}, {"_id": 0})
+            if not account:
+                raise temporary_mail.TemporaryMailError("Connected account was not saved")
+            await self.set_state(active_account_id=account["id"])
+            await status.edit_text("Account connected. Folder copy aur rename ho raha hai…")
+            await self._auto_wait(0)
+            completed = bool(await self.save_link(
+                update, url, account=account, job_prefix=prefix, job_scope=scope, cancelled=self.auto_cancel,
+            ))
+            if not completed:
+                await self.set_state(auto_create=False)
+                await status.edit_text("Automatic mode stopped after the folder error. Check the destination before restarting.")
+            return completed
+        except asyncio.CancelledError:
+            if not self.auto_cancel.is_set():
+                raise
+            # A user cancellation does not replay a partially completed MEGA operation.
+            await self.set_state(auto_create=False)
+            if status is not None:
+                await status.edit_text("Automatic mode stopped. Check the account and destination before restarting.")
+            return False
+        except Exception as error:
+            self.renamer.fail_until[update.effective_user.id] = time.time() + 120
+            await self.set_state(auto_create=False)
+            if status is None:
+                raise
+            reason = f"MEGA error {error.code}: {error}" if isinstance(error, MegaError) else (
+                "mail.tm inbox or verification failed" if isinstance(error, temporary_mail.TemporaryMailError)
+                else "MEGA or the email service did not complete the request"
+            )
+            await status.edit_text(
+                f"Automatic job stopped: {reason}. "
+                "Check the account and destination before retrying; no signup was retried automatically."
+            )
+            return False
+        finally:
+            if reserved:
+                self.renamer.busy_accounts.discard(email)
+            self.auto_cancel = None
 
     async def cmd_newjob(self, update, ctx):
         if self.pending_signup:
@@ -631,10 +779,15 @@ class Manager:
                 best, best_free = a, free
         return best
 
-    async def save_link(self, update: Update, url: str, *, account=None, job_prefix=None, job_scope=None):
+    async def save_link(self, update: Update, url: str, *, account=None, job_prefix=None, job_scope=None, cancelled=None):
+        def check_cancelled():
+            if cancelled and cancelled.is_set():
+                raise asyncio.CancelledError
+
         msg = await update.message.reply_text("Link check ho raha hai...")
         is_folder = ms.is_folder_link(url)
         try:
+            check_cancelled()
             is_job = job_scope is not None
             flags = job_scope_flags(job_scope) if is_job else None
             if is_job and (not is_folder or (any(flags.values()) and not job_prefix)):
@@ -643,13 +796,16 @@ class Manager:
             if not acc:
                 await msg.edit_text("Kisi bhi account se connect nahi ho paya. Thodi der baad try karo.")
                 return
+            check_cancelled()
             payload = await self.run(acc, ms.public_folder_nodes if is_folder else ms.link_info, url)
+            check_cancelled()
             li = ms.folder_info(payload) if is_folder else payload
             st = await self.refresh_storage(acc) if account or not (await self.get_state()).get("auto_switch") else acc
             free = st["total"] - st["used"]
             warn = f"\n⚠️ Size {gb(li['size'])} hai, khali sirf {gb(free)}. Phir bhi copy kar raha hoon (MEGA app jaisa)." if free < li["size"] else ""
             extra = f"\n{li['folders']} folders, {li['files']} files" if is_folder else ""
             await msg.edit_text(f"Save ho raha hai: {li['name']} ({gb(li['size'])}){extra}{warn}...")
+            check_cancelled()
             try:
                 if is_job:
                     new_h = await self.run(acc, ms.import_folder_link, url, acc.get("save_folder"), payload, True)
@@ -660,18 +816,23 @@ class Manager:
                     await msg.edit_text(f"MEGA ne mana kar diya: {acc['label']} ki storage full hai ({gb(free)} khali, chahiye {gb(li['size'])}). /auto ON karo ya dusra account jodo.")
                     return
                 raise
+            check_cancelled()
+            expected_count = sum(node.get("t") in (0, 1) for node in payload) if is_job else None
+            if is_job and not expected_count:
+                await msg.edit_text("Folder copy returned an empty source tree. Check the destination.")
+                return False
             if not new_h:
                 await msg.edit_text("MEGA did not return the copied item's handle. Check the destination before retrying.")
                 return False
             if is_job and any(flags.values()):
                 client = await self.account_client(acc)
                 tree = await client.fetch_tree()
+                check_cancelled()
                 if new_h not in tree.nodes:
                     await msg.edit_text("Folder was copied, but it could not be read for renaming. Check the destination.")
                     return False
                 all_nodes = list(self.renamer.walk(tree, new_h, True)) + [tree.nodes[new_h]]
-                expected = sum(node.get("t") in (0, 1) for node in payload)
-                if not expected or len(all_nodes) != expected:
+                if len(all_nodes) != expected_count:
                     await msg.edit_text(
                         "Folder was copied, but the imported tree is incomplete or unreadable. "
                         "Check the destination before continuing."
@@ -682,7 +843,14 @@ class Manager:
                 )]
                 items = [(node, renamed) for node in nodes
                          if (renamed := self.with_prefix(job_prefix, node.name)) != node.name]
-                ok, failed = await client.rename_many(items) if items else ([], 0)
+                if items:
+                    if cancelled:
+                        ok, failed = await client.rename_many(items, cancel_event=cancelled)
+                    else:
+                        ok, failed = await client.rename_many(items)
+                else:
+                    ok, failed = [], 0
+                check_cancelled()
                 if failed:
                     await msg.edit_text(f"Folder copied; {len(ok)} renamed, {failed} failed. Check the destination.")
                     return False
@@ -697,10 +865,15 @@ class Manager:
                 except Exception as e:
                     await msg.edit_text(f"Link saved, but folder rename failed: {describe(e)}")
                     return False
+            check_cancelled()
             share = ""
             if new_h:
                 try:
-                    share = "\n\nAapke account ka link:\n" + await self.get_share_link(acc, new_h)
+                    if is_job:
+                        link = await self.get_share_link(acc, new_h, expected_count=expected_count)
+                    else:
+                        link = await self.get_share_link(acc, new_h)
+                    share = "\n\nAapke account ka link:\n" + link
                 except Exception as e:
                     await msg.edit_text(f"Link saved, but a share link could not be created: {describe(e)}")
                     return False
@@ -736,8 +909,17 @@ class Manager:
             await update.message.reply_text("Finish or cancel the current folder job first.")
             return
         if links:
+            automatic = (await self.get_state()).get("auto_create", False)
             for url in links:
-                if not await self.save_link(update, url):
+                if automatic and ms.is_folder_link(url):
+                    scope = await self.job_settings()
+                    prefix = (await self.renamer.user(update)).get("prefix")
+                    if any(scope.values()) and not prefix:
+                        await update.message.reply_text("Set a prefix with /prefix, or disable all rename options in /jobsettings.")
+                        return
+                    if not await self.auto_folder(update, url, prefix, scope):
+                        break
+                elif not await self.save_link(update, url):
                     break
             return
         pending = (await self.get_state()).get("pending")
@@ -873,6 +1055,8 @@ MANAGER_COMMANDS = {
     "addaccount": "Connect a MEGA account",
     "newaccount": "Create a MEGA account with your email",
     "newjob": "Create a new account and copy a folder",
+    "autocreate": "Automatically create an account for each folder",
+    "cancelauto": "Stop the current automatic job",
     "jobsettings": "Choose which items to rename",
     "verified": "Connect your verified new account",
     "resumejob": "Resume a waiting folder job",
@@ -900,6 +1084,7 @@ def attach_manager(app, renamer):
         await manager.cmd_jobsettings(update, ctx)
 
     app.add_handler(CallbackQueryHandler(manager.guard(open_job_settings), pattern=r"^jobsettings$"))
+    app.add_handler(CallbackQueryHandler(manager.guard(manager.on_autocreate_toggle), pattern=r"^autocreatetoggle$"))
     app.add_handler(CallbackQueryHandler(manager.guard(manager.on_job_settings), pattern=r"^jobtoggle:(root|folders|files)$"))
     app.add_handler(CallbackQueryHandler(
         manager.guard(manager.on_button),

@@ -6,7 +6,22 @@
 
 One Telegram bot for bulk renaming and for managing multiple MEGA accounts. Authorized users retain the Renamer commands and their own saved sessions. The owner can also manage accounts and files from a private chat.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:82d7a5db9e96cec516ac18792629051bda57b535d5da22cb9a8d19bb4e1afda1 -->
+
 - Send `/manager` to open the account and folder menu. Add an account with `/addaccount email password [2fa]`, then use `/accounts` to select it.
+- To create a new account for each folder link, set `/prefix`, choose `/jobsettings`, and send `/autocreate on`. Each folder link then creates a new temporary inbox from [mail.tm](https://mail.tm), attempts one MEGA signup and verification, copies the folder, applies the selected rename options, and returns a share link when all steps succeed. Send `/autocreate off` to restore normal link handling; `/cancelauto` requests cancellation.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a3f3e9c0dec4bb2cabb47c476e14e12d14bdf15fe0c036d0786d3e8db7e55157 -->
+
+- Signup attempts are separated by at least two minutes and API errors stop processing rather than trigger a retry. Up to ten folder messages can wait in memory while a job runs; queued messages are lost if the bot restarts. A failure or cancellation switches automatic mode OFF and stops queued messages. Inspect the account and destination before enabling it again.
+- The mailbox token and generated account password exist only in process memory while a job runs. They are not saved. Temporary inboxes can expire, and if the stored MEGA session expires the generated account may become inaccessible. mail.tm can access verification emails. MEGA may reject or lock accounts; its terms prohibit multiple free accounts.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- /coderabbit-ai-generated:v1 -->
 - Browse and select a save folder with `/folders`. Paste a file or folder MEGA link in the owner's private chat to copy it. Copied items include a share link when MEGA permits sharing.
 - Use `/search name` to find items and `/auto` to choose the account with the most available space for imports. File and folder actions include rename, move, share, and move to Rubbish Bin.
 - `/prefix` controls bulk rename. `/saveprefix` controls the prefix of newly imported folders. `/renameactive` bulk renames the selected Manager account; `/rename` still uses the normal Renamer session.
