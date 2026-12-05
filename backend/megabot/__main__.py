@@ -6,6 +6,7 @@ from dotenv import load_dotenv
 from motor.motor_asyncio import AsyncIOMotorClient
 
 from .bot import build_application, owner_from_env
+from .instance import poller_lock
 from .store import Store
 
 load_dotenv()
@@ -14,11 +15,16 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 def main():
-    db = AsyncIOMotorClient(os.environ["MONGO_URL"])[os.environ["DB_NAME"]]
-    store = Store(db, os.environ["SESSION_SECRET"])
-    asyncio.get_event_loop().run_until_complete(store.ensure_indexes())
-    app = build_application(os.environ["TELEGRAM_BOT_TOKEN"], store, owner_from_env())
-    app.run_polling(drop_pending_updates=True)
+    token = os.environ["TELEGRAM_BOT_TOKEN"]
+    with poller_lock(token):
+        mongo = AsyncIOMotorClient(os.environ["MONGO_URL"])
+        try:
+            store = Store(mongo[os.environ["DB_NAME"]], os.environ["SESSION_SECRET"])
+            asyncio.get_event_loop().run_until_complete(store.ensure_indexes())
+            app = build_application(token, store, owner_from_env())
+            app.run_polling(drop_pending_updates=True)
+        finally:
+            mongo.close()
 
 
 if __name__ == "__main__":

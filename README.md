@@ -40,22 +40,32 @@ Bot:  ✅ Renamed 235 items
 
 When an unauthorized user tries the bot, the owner gets an access request with an **✅ Authorize** button.
 
-### Keeping your MEGA account safe from "malicious login" locks
-MEGA locks an account when it sees many fresh logins, especially from servers in another country. To reduce this, the bot:
-- logs in **once** with `/login` and reuses the saved session for every `/rename`, so MEGA sees a single login.
-- waits 2 minutes after a failed login before it tries again, so wrong passwords never spam MEGA.
-- closes the session properly on `/logout`.
+<!-- coderabbit-ai-generated:v1 -->
 
-Tips: host the bot on a VPS in the **same country you normally use MEGA from**, don't log in from many bots at once, and turn on 2FA (then send `/login email password 123456`).
+<!-- coderabbit-ai-generated-section:v1:0be0ddd59b264a7385c53f51f77de89686e01bdd49f473eb9c50a25a4368fc89 -->
 
-**Why it's fast:** it uses its own async MEGA client, sends renames in batches of 250 with 6 batches in parallel, and solves MEGA's login security puzzle automatically.
+### MEGA sessions and account locks
+
+Repeated login commands for the same Telegram user and MEGA email reuse the encrypted session. An expired session needs an explicit login. Failed authentication starts a two-minute cooldown for both the Telegram user and the normalized email. Cooldowns are in memory and reset on restart.
+
+Login, rename and logout reject overlapping commands for the same user or email. Renames send at most 150 changes per request, one batch at a time, with a pause between batches. If MEGA signals a rate limit, a block or an uncertain request outcome, the job stops. Inspect the drive before starting another job; earlier writes may have succeeded.
+
+Run one poller per bot token. On a single Linux VPS the standalone worker and dashboard use the same file lock. Containers must mount the same lock directory (as in Compose); isolated hosts or private temporary directories do not coordinate. Set `RUN_BOT=false` for a separate dashboard. Keep the existing Mongo volume, database name and `SESSION_SECRET` across restarts.
+
+Only MEGA can confirm the reason it locked an account. For an incident, record the deployed commit, UTC job/login times, MEGA error codes and the time of the lock notice. Do not share passwords, tokens, session IDs or full request URLs.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:e7f5d984031328591b09dea8c5c5b556b6b1867c29ce1bdbf40d9530826ef343 -->
 
 ## Project layout
 ```
 backend/
   megabot/        # the bot (standalone: python -m megabot)
     crypto.py     # MEGA crypto (AES / key derivation / RSA session)
-    client.py     # async MEGA API client with batched parallel renames
+    client.py     # async MEGA API client with sequential rename batches
     store.py      # MongoDB (user settings, jobs, logs)
     bot.py        # Telegram handlers
   server.py       # optional FastAPI dashboard API (also runs the bot)
@@ -63,6 +73,8 @@ backend/
 frontend/         # optional React dashboard
 docker-compose.yml
 ```
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Run locally
 ```bash

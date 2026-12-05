@@ -381,7 +381,7 @@ class TestLoginSession:
             assert len(fake_mega.login_calls) == 1
             assert "Too many failed logins" in sent[0].edits[-1]
             # after cooldown passes, login allowed
-            b.fail_until[OWNER] = 0
+            b.fail_until[OWNER] = b.fail_until["a@b.c"] = 0
             upd, sent = await do_login(b)
             assert len(fake_mega.login_calls) == 2 and "Logged in" in sent[0].edits[-1]
         run(body)
@@ -584,49 +584,84 @@ def mk_nodes(n):
 
 
 class TestRenameMany:
-    def test_batching_retry_and_failures(self):
+    def test_paced_batches_count_individual_failures(self):
         async def body():
-            c = MegaClient(None, sid="x", master_key=[1, 2, 3, 4], user_handle="u")
-            calls = []
-            seen_retry = set()
-
-            async def req(cmds, retries=6):
-                calls.append(len(cmds))
-                out = []
-                for cmd in cmds:
-                    h = cmd["n"]
-                    if h == "h3" and h not in seen_retry:
-                        seen_retry.add(h)
-                        out.append(-3)
-                    elif h == "h7":
-                        out.append(-11)
-                    else:
-                        out.append(0)
-                return out
-            c.request = req
-            prog = []
-
-            async def on_progress(d, t):
-                prog.append((d, t))
-            items = mk_nodes(600)
-            ok, failed = await c.rename_many(items, on_progress=on_progress)
-            assert sorted(calls[:3], reverse=True) == [250, 250, 100]
-            assert 1 in calls  # retry chunk for h3
-            assert failed == 1 and len(ok) == 599
-            assert len(prog) == 3 and prog[-1] == (600, 600)
+            c = MegaClient(None, master_key=[1, 2, 3, 4])
+            c.request = AsyncMock(side_effect=[[0, -11], [0]])
+            items = mk_nodes(3)
+            ok, failed = await c.rename_many(items, batch=2)
+            assert c.request.await_count == 2
+            assert ok == [items[0], items[2]] and failed == 1
             assert items[0][0].name == "new0.mkv"
         asyncio.run(body())
 
-    def test_chunk_megaerror_counted_failed(self):
+    def test_error_stops_later_batches(self):
         async def body():
-            c = MegaClient(None, sid="x", master_key=[1, 2, 3, 4], user_handle="u")
-
-            async def req(cmds, retries=6):
-                raise MegaError(-3)
-            c.request = req
-            ok, failed = await c.rename_many(mk_nodes(10))
-            assert ok == [] and failed == 10
+            c = MegaClient(None, master_key=[1, 2, 3, 4])
+            c.request = AsyncMock(side_effect=MegaError(-4))
+            with pytest.raises(MegaError):
+                await c.rename_many(mk_nodes(3), batch=2)
+            assert c.request.await_count == 1
         asyncio.run(body())
+
+
+def test_shared_account_and_duplicate_login(fake_mega):
+    async def body(store):
+        b = MegaRenamerBot(store, OWNER)
+        fake_mega.login_gate = asyncio.Event()
+        await store.update_user(55, authorized=True)
+        first = asyncio.create_task(do_login(b))
+        while not fake_mega.login_calls:
+            await asyncio.sleep(0)
+        _, sent = await do_login(b, uid=55, args=("a@b.C", "pw"))
+        assert "already running" in sent[0].text
+        fake_mega.login_gate.set()
+        await first
+        await do_login(b)
+        assert len(fake_mega.login_calls) == 1
+    run(body)
+
+
+@pytest.mark.parametrize("status,payload,code", [(429, None, -4), (503, None, -3), (200, [-16], -16), (200, -4, -4)])
+def test_api_errors_never_replayed(status, payload, code):
+    import httpx
+    http = AsyncMock()
+    http.post.return_value = httpx.Response(status, json=payload)
+    with pytest.raises(MegaError) as err:
+        asyncio.run(MegaClient(http).login("test@example.invalid", "pw"))
+    assert err.value.code == code
+    assert http.post.await_count == 1
+
+
+def test_ambiguous_write_is_not_replayed():
+    import httpx
+    http = AsyncMock()
+    http.post.side_effect = httpx.ReadTimeout("no reply")
+    client = MegaClient(http, master_key=[1, 2, 3, 4])
+    with pytest.raises(MegaError):
+        asyncio.run(client.rename_many(mk_nodes(3), batch=2))
+    assert http.post.await_count == 1
+
+
+def test_repeated_challenge_stops():
+    import httpx
+    http = AsyncMock()
+    http.post.return_value = httpx.Response(402, headers={"X-Hashcash": "test"})
+    with patch("megabot.client.solve_hashcash", return_value="response") as solve:
+        with pytest.raises(MegaError):
+            asyncio.run(MegaClient(http).request([{"a": "us0"}]))
+    assert http.post.await_count == 2
+    solve.assert_called_once()
+
+
+def test_poller_exclusion_across_processes(tmp_path, monkeypatch):
+    import subprocess
+    from megabot.instance import poller_lock
+    monkeypatch.setenv("MEGABOT_LOCK_DIR", str(tmp_path))
+    cmd = [sys.executable, "-c", "from megabot.instance import poller_lock\nwith poller_lock('test'): pass"]
+    with poller_lock("test"):
+        assert subprocess.run(cmd).returncode != 0
+    assert subprocess.run(cmd).returncode == 0
 
 
 # ---------- Real MEGA login (fake creds) ----------

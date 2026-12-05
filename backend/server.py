@@ -1,6 +1,6 @@
 import logging
 import os
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,6 +13,7 @@ ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
 
 from megabot.bot import OWNER_COMMANDS, build_application, owner_from_env  # noqa: E402
+from megabot.instance import poller_lock
 from megabot.store import Store  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
@@ -25,37 +26,58 @@ store = Store(db, os.environ["SESSION_SECRET"])
 state = {"running": False, "username": None, "started_at": None, "error": None}
 
 
+@asynccontextmanager
 async def start_bot():
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     if not token or os.environ.get("RUN_BOT", "true").lower() != "true":
         state["error"] = "TELEGRAM_BOT_TOKEN not configured" if not token else "RUN_BOT disabled"
-        return None
+        yield
+        return
+    tg = None
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(poller_lock(token))
+            tg = build_application(token, store, owner_from_env())
+            await tg.initialize()
+            await tg.start()
+            await tg.updater.start_polling(drop_pending_updates=True)
+            me = await tg.bot.get_me()
+            await store.log("INFO", f"Bot @{me.username} started polling")
+            state.update(running=True, username=me.username, started_at=datetime.now(timezone.utc).isoformat(), error=None)
+        except Exception as e:
+            state.update(running=False, error=type(e).__name__)
+            logger.exception("bot failed to start")
+            if tg is not None:
+                await stop_bot(tg)
+                tg = None
+            stack.close()
+        try:
+            yield
+        finally:
+            if tg is not None:
+                await stop_bot(tg)
+            state["running"] = False
+
+
+async def stop_bot(tg):
     try:
-        tg = build_application(token, store, owner_from_env())
-        await tg.initialize()
-        await tg.start()
-        await tg.updater.start_polling(drop_pending_updates=True)
-        me = await tg.bot.get_me()
-        state.update(running=True, username=me.username, started_at=datetime.now(timezone.utc).isoformat(), error=None)
-        await store.log("INFO", f"Bot @{me.username} started polling")
-        return tg
-    except Exception as e:
-        state["error"] = str(e)
-        logger.exception("bot failed to start")
-        await store.log("ERROR", f"Bot failed to start: {e}")
-        return None
+        if tg.updater.running:
+            await tg.updater.stop()
+        if tg.running:
+            await tg.stop()
+        await tg.shutdown()
+    finally:
+        await tg.post_shutdown(tg)
 
 
 @asynccontextmanager
 async def lifespan(_app):
     await store.ensure_indexes()
-    tg = await start_bot()
-    yield
-    if tg:
-        await tg.updater.stop()
-        await tg.stop()
-        await tg.shutdown()
-    client.close()
+    try:
+        async with start_bot():
+            yield
+    finally:
+        client.close()
 
 
 app = FastAPI(lifespan=lifespan)

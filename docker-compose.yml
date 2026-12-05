@@ -7,6 +7,8 @@ services:
   bot:
     build: ./backend
     restart: unless-stopped
+    volumes:
+      - /tmp/megabot-poller:/tmp/megabot-poller
     env_file: ./backend/.env.example
     environment:
       MONGO_URL: mongodb://mongo:27017
