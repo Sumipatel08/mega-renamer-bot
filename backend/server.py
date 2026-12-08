@@ -29,8 +29,11 @@ state = {"running": False, "username": None, "started_at": None, "error": None}
 @asynccontextmanager
 async def start_bot():
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    required = os.environ.get("BOT_STARTUP_REQUIRED", "false").lower() == "true"
     if not token or os.environ.get("RUN_BOT", "true").lower() != "true":
         state["error"] = "TELEGRAM_BOT_TOKEN not configured" if not token else "RUN_BOT disabled"
+        if required:
+            raise RuntimeError(state["error"])
         yield
         return
     tg = None
@@ -52,6 +55,8 @@ async def start_bot():
                 await stop_bot(tg)
                 tg = None
             stack.close()
+            if required:
+                raise
         try:
             yield
         finally:

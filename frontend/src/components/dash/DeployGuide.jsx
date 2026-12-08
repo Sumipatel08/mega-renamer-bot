@@ -1,9 +1,9 @@
 import { useState } from "react";
 import { BookOpen } from "lucide-react";
 const TABS = {
-  docker: ["cp backend/env.example backend/.env", "# TELEGRAM_BOT_TOKEN set karein", "docker compose up -d --build"],
+  docker: ["[ -f backend/.env ] || cp backend/env.example backend/.env", "# TELEGRAM_BOT_TOKEN, OWNER_ID, DB_NAME aur SESSION_SECRET set karein", "docker compose up -d --build", "# Dashboard: http://127.0.0.1:8080 (server par)"],
   python: ["cd backend", "pip install -r requirements-bot.txt", "cp env.example .env", "python -m megabot"],
-  env: ["TELEGRAM_BOT_TOKEN=<from @BotFather>", "OWNER_ID=<your Telegram user id>", "MONGO_URL=mongodb://localhost:27017", "DB_NAME=megabot", "SESSION_SECRET=<Fernet key>", "RUN_BOT=true   # false if bot runs elsewhere"],
+  env: ["TELEGRAM_BOT_TOKEN=<from @BotFather>", "OWNER_ID=<your Telegram user id>", "MONGO_URL=mongodb://localhost:27017", "DB_NAME=megabot", "SESSION_SECRET=<Fernet key>", "RUN_BOT=true   # standalone API: false if bot runs elsewhere"],
   botfather: ["1. t.me/BotFather par /newbot bhejein", "2. Name aur username chunein", "3. Token ko TELEGRAM_BOT_TOKEN mein set karein", "4. Private bot chat mein /login email password bhejein", "5. /prefix set karein, phir /rename bhejein", "6. Owner /manager se accounts manage karein"],
 };
 export default function DeployGuide() {

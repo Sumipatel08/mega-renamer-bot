@@ -135,14 +135,31 @@ docker-compose.yml
 
 Use one token from [BotFather](https://t.me/BotFather). Find your own Telegram user ID and set it as `OWNER_ID`. Generate a fresh Fernet key for a new database, or keep your current key if reusing the Renamer database.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:676bbd2554df3a3f67dc293a625e1ef7e642629c0489e8e4d373754b01049062 -->
+
 ```bash
-cp backend/env.example backend/.env
-# Edit backend/.env to set TELEGRAM_BOT_TOKEN, OWNER_ID and SESSION_SECRET
+# Only create this file for a new installation; keep your existing file on upgrades.
+[ -f backend/.env ] || cp backend/env.example backend/.env
+# Set TELEGRAM_BOT_TOKEN, OWNER_ID, DB_NAME and SESSION_SECRET in backend/.env.
 docker compose up -d --build
 docker compose logs -f bot
 ```
 
+Compose starts MongoDB, the Telegram bot and dashboard API in one process, and the frontend. Open `http://127.0.0.1:8080` on the server, or use an SSH tunnel such as `ssh -L 8080:127.0.0.1:8080 user@server` and open that address locally. The dashboard and API have no authentication, so the default binding is loopback only. To change the binding or port, set `DASHBOARD_HOST` and `DASHBOARD_PORT` in the shell or a project-root `.env` file used by Compose; expose the dashboard only behind access controls. These are Compose settings, separate from `backend/.env`.
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:58b17b6d7742aab45679c72ff4ead00690972636c1206769006ef5275e18e343 -->
+
+Compose reads `backend/.env` by default; set `BACKEND_ENV_FILE` in the shell or project-root `.env` to use another file. Compose uses its internal MongoDB service regardless of `MONGO_URL` in that file.
+
+<!-- /coderabbit-ai-generated:v1 --> Keep the existing Compose project name, Mongo volume, `DB_NAME` and `SESSION_SECRET` when upgrading. Compose enables one bot poller in the API process, keeps the shared lock mount, and restarts the service if bot startup fails. Stop any old bot process using the same token before starting Compose.
+
 For a standalone installation with a running MongoDB instance:
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ```bash
 cd backend
@@ -157,9 +174,17 @@ Stop the old bot processes before starting the combined bot with an existing tok
 
 <!-- /coderabbit-ai-generated:v1 -->
 
-## Web dashboard (optional)
-`backend/server.py` runs the bot inside the API process and serves `/api/status`, `/api/stats`, `/api/jobs` and `/api/logs`. The React app in `frontend/` shows that data.
-Run **only one** poller per bot token. If you run `python -m megabot` somewhere else, set `RUN_BOT=false` for the dashboard.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:27cd6cb99041a585b4cb1d64590aa79d4ebf79092a6f7d268682a17ee66a39aa -->
+
+## Web dashboard
+
+The Compose frontend serves the React app and proxies `/api/` to the internal FastAPI service. The API runs the bot and provides `/api/status`, `/api/stats`, `/api/jobs` and `/api/logs`. MongoDB and the API have no host ports; the frontend is the only published service.
+
+For a separate, non-Compose dashboard process, set `RUN_BOT=false` if `python -m megabot` is already running elsewhere. Run only one poller per token.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Deploy guide
 1. Create a bot with [@BotFather](https://t.me/BotFather) using `/newbot` and copy the token.
