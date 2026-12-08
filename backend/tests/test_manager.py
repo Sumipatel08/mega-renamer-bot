@@ -203,6 +203,8 @@ def test_renameactive_uses_selected_session():
     (["sequence", {"e": []}], "saved"),
     (["sequence", {"e": {"0": -17}}], "quota"),
     ({"f": []}, "uncertain"),
+    (None, "wrong_key"),
+    (None, "missing_share_key"),
 ])
 def test_save_public_folder_resolves_copy_and_never_retries(reply, expected):
     async def flow():
@@ -213,6 +215,7 @@ def test_save_public_folder_resolves_copy_and_never_retries(reply, expected):
         dest_handle = "SAVETO12"
         calls = []
         attrs = {"n": "Example folder"}
+        root_handle = "FOLDER01"
         copied = False
 
         def respond(req):
@@ -222,8 +225,13 @@ def test_save_public_folder_resolves_copy_and_never_retries(reply, expected):
             if cmd["a"] == "f" and "n" in req.url.params:
                 assert req.url.params["n"] == public_handle
                 assert "sid" not in req.url.params
+                # MEGA may list a key for an enclosing share before the
+                # linked root's key. The public URL handle is different.
+                keys = "ENCLOS01:" + a32_to_b64(encrypt_key(node_key, master_key))
+                if expected != "missing_share_key":
+                    keys += f"/{root_handle}:" + a32_to_b64(encrypt_key(node_key, share_key))
                 return httpx.Response(200, json=[{"f": [
-                    {"t": 1, "h": "FOLDER01", "p": "", "k": f"{public_handle}:{a32_to_b64(encrypt_key(node_key, share_key))}",
+                    {"t": 1, "h": root_handle, "k": keys,
                      "a": b64url_encode(encrypt_attr(attrs, node_key))}
                 ]}])
             if cmd["a"] == "f":
@@ -243,7 +251,8 @@ def test_save_public_folder_resolves_copy_and_never_retries(reply, expected):
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
             session = MegaClient(http, "saved", master_key, "owner")
-            url = f"https://mega.nz/folder/{public_handle}#{a32_to_b64(share_key)}"
+            link_key = master_key if expected == "wrong_key" else share_key
+            url = f"https://mega.nz/folder/{public_handle}#{a32_to_b64(link_key)}"
             manager = Manager(SimpleNamespace(store=SimpleNamespace(db=None)))
             acc = {"id": "one", "label": "Test", "save_folder": dest_handle}
             manager.account_client = AsyncMock(return_value=session)
@@ -258,6 +267,13 @@ def test_save_public_folder_resolves_copy_and_never_retries(reply, expected):
                 assert result is True
                 assert "https://mega.nz/folder/PUBLIC02#synthetic" in message
                 manager.get_share_link.assert_awaited_once_with(acc, "NEW", expected_count=1)
+            elif expected in ("wrong_key", "missing_share_key"):
+                assert result is False
+                assert "stopped before copying" in message
+                assert "original MEGA folder link" in message
+                manager.get_share_link.assert_not_awaited()
+                assert calls == ["f"]
+                return
             else:
                 assert not result
                 assert ("storage full" if expected == "quota" else "copy outcome is uncertain") in message

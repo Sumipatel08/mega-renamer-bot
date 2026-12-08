@@ -519,7 +519,7 @@ class Manager:
             ))
             if not completed:
                 await self.set_state(auto_create=False)
-                await status.edit_text("Automatic mode stopped after the folder error. Check the destination before restarting.")
+                await status.edit_text("Automatic mode stopped. See the link save message for what to check before restarting.")
             return completed
         except asyncio.CancelledError:
             if not self.auto_cancel.is_set():
@@ -890,6 +890,9 @@ class Manager:
                 disable_web_page_preview=True, reply_markup=kb,
             )
             return True
+        except ms.FolderSourceError as e:
+            await msg.edit_text(f"Link save stopped before copying: {e}. Check the original MEGA folder link, including its key.")
+            return False
         except Exception as e:
             await msg.edit_text(f"Link save stopped: {describe(e)}. Check the destination before retrying.")
             return False

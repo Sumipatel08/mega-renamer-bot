@@ -9,7 +9,7 @@ from Crypto.Cipher import AES
 from Crypto.PublicKey import RSA
 from mega import Mega
 from mega.crypto import (
-    a32_to_base64, a32_to_str, base64_to_a32, base64_url_decode, base64_url_encode,
+    a32_to_base64, a32_to_str, base64_url_decode, base64_url_encode,
     decrypt_attr, decrypt_key, encrypt_key,
 )
 
@@ -24,6 +24,10 @@ LINK_RE = re.compile(
 
 class FolderCopyError(ValueError):
     """A folder-copy failure with a message safe to show in Telegram."""
+
+
+class FolderSourceError(FolderCopyError):
+    """The public folder could not be read before submitting the copy."""
 
 
 async def begin_signup(client, email, password, name):
@@ -152,21 +156,46 @@ def _name_key(k):
 
 def public_folder_nodes(m, url):
     fh, fk = parse_folder_link(url)
-    folder_key = base64_to_a32(fk)
+    try:
+        key_bytes = base64_url_decode(fk)
+    except ValueError as exc:
+        raise FolderSourceError("The folder link has an invalid key") from exc
+    if len(key_bytes) != 16:
+        raise FolderSourceError("The folder link has an invalid key")
+    folder_key = bytes_to_a32(key_bytes)
     data = m.api([{"a": "f", "c": 1, "r": 1}], public_folder=fh)
+    raw_nodes = data["f"]
+    if not raw_nodes:
+        raise FolderSourceError("MEGA returned an empty source folder listing")
+    ids = {n["h"] for n in raw_nodes}
+    roots = [n for n in raw_nodes if n.get("p") not in ids]
+    if len(roots) != 1 or roots[0].get("t") != 1:
+        raise FolderSourceError("The shared folder listing does not have a single root")
+    root_handle = roots[0]["h"]
     nodes = []
-    for n in data["f"]:
+    for n in raw_nodes:
         raw_key = n.get("k")
         if n.get("t") not in (0, 1) or not isinstance(raw_key, str) or not raw_key:
-            raise FolderCopyError("A shared node key is unavailable")
-        key_part = raw_key.split("/")[0]
-        encoded = key_part.split(":", 1)[-1]
+            raise FolderSourceError("A shared node key is unavailable")
+        # MEGA can send keys for several enclosing shares. Only the entry for
+        # the linked root is encrypted with this link's key.
+        if ":" in raw_key:
+            entries = dict(part.split(":", 1) for part in raw_key.split("/") if ":" in part)
+            encoded = entries.get(root_handle, entries.get(fh))
+        else:
+            encoded = raw_key
         if not encoded:
-            raise FolderCopyError("A shared node key is unavailable")
-        key = decrypt_key(base64_to_a32(encoded), folder_key)
-        attrs = decrypt_attr(base64_url_decode(n["a"]), _name_key(key))
-        if not attrs or "n" not in attrs:
-            raise FolderCopyError("A shared node could not be decrypted")
+            raise FolderSourceError("A shared node has no key for the linked folder")
+        try:
+            encrypted_key = base64_url_decode(encoded)
+            if len(encrypted_key) != (32 if n["t"] == 0 else 16):
+                raise ValueError("Unexpected node key length")
+            key = decrypt_key(bytes_to_a32(encrypted_key), folder_key)
+            attrs = decrypt_attr(base64_url_decode(n.get("a") or ""), _name_key(key))
+        except (ValueError, TypeError) as exc:
+            raise FolderSourceError("A shared node could not be decrypted") from exc
+        if not isinstance(attrs, dict) or not isinstance(attrs.get("n"), str):
+            raise FolderSourceError("A shared node could not be decrypted")
         nodes.append({**n, "key": key, "name": attrs["n"], "_attrs": attrs})
     return nodes
 
@@ -179,7 +208,7 @@ def folder_info(nodes):
     if not nodes:
         raise FolderCopyError("MEGA returned an empty source folder listing")
     ids = {n["h"] for n in nodes if n["t"] == 1}
-    root = next((n for n in nodes if n["p"] not in ids), nodes[0])
+    root = next((n for n in nodes if n.get("p") not in ids), nodes[0])
     files = [n for n in nodes if n["t"] == 0]
     return {"name": root["name"], "size": sum(n.get("s", 0) for n in files), "files": len(files), "folders": len(ids)}
 
@@ -247,7 +276,7 @@ def import_folder_link(m, url, dest=None, nodes=None, require_root=False):
     items = []
     for n in nodes:
         item = {"h": n["h"], "t": n["t"], "a": n["a"], "k": a32_to_base64(encrypt_key(n["key"], m.master_key))}
-        if n["p"] in ids:
+        if n.get("p") in ids:
             item["p"] = n["p"]
         items.append(item)
     before = set(m.get_files()) if require_root else None
