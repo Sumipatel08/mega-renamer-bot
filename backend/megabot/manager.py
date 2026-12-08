@@ -232,12 +232,16 @@ class Manager:
         return MegaClient(self.renamer.http, data["sid"], data["mk"], data["uh"])
 
     async def expire_account(self, acc):
+        # A Manager account can share the owner's Renamer session. Clear both
+        # copies only when they represent the same expired MEGA session.
+        account_session = self.renamer.store.decode_session(acc)
         if acc.get("session"):
             await self.db.mega_accounts.update_one({"id": acc["id"]}, {"$unset": {"session": ""}})
-        else:
-            owner = await self.renamer.store.get_user(self.renamer.owner_id) or {}
-            if owner.get("email") == acc["email"]:
-                await self.renamer.store.logout(self.renamer.owner_id)
+        owner = await self.renamer.store.get_user(self.renamer.owner_id) or {}
+        owner_session = self.renamer.store.decode_session(owner)
+        if (owner.get("email") == acc["email"] and owner_session and
+                (not account_session or owner_session.get("sid") == account_session.get("sid"))):
+            await self.renamer.store.logout(self.renamer.owner_id)
 
     async def run(self, acc, op, *args):
         client = await self.account_client(acc)
@@ -773,7 +777,7 @@ class Manager:
         s = await self.get_state()
         if not s.get("auto_switch"):
             return await self.active_account()
-        best, best_free = None, -1
+        best, best_free = None, None
         for a in await self.db.mega_accounts.find({}, {"_id": 0}).to_list(100):
             try:
                 st = await self.refresh_storage(a)
@@ -783,7 +787,7 @@ class Manager:
                 continue
             free = st["total"] - st["used"]
             a.update(st)
-            if free > best_free:
+            if best is None or free > best_free:
                 best, best_free = a, free
         return best
 
@@ -802,7 +806,17 @@ class Manager:
                 raise ValueError("Invalid folder job")
             acc = account or await self.pick_account_for()
             if not acc:
-                await msg.edit_text("Kisi bhi account se connect nahi ho paya. Thodi der baad try karo.")
+                if await self.db.mega_accounts.count_documents({}) == 0:
+                    await msg.edit_text(
+                        "Manager mein koi MEGA account nahi juda. Bot ki private chat mein "
+                        "/addaccount email password [2fa] se account jodein. "
+                        "Agar /login kiya hai, usi email ka saved session reuse ho sakta hai."
+                    )
+                else:
+                    await msg.edit_text(
+                        "Auto selection ko valid MEGA session nahi mila. /accounts check karein aur "
+                        "bot ki private chat mein /addaccount email password [2fa] se account reconnect karein."
+                    )
                 return
             check_cancelled()
             payload = await self.run(acc, ms.public_folder_nodes if is_folder else ms.link_info, url)
