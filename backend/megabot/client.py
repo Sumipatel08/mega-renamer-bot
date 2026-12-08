@@ -92,30 +92,37 @@ class MegaClient:
         self.seq = random.randint(0, 0xFFFFFFFF)
         self.req_id = "".join(random.choices(string.ascii_letters + string.digits, k=10))
 
-    async def request(self, cmds, retries=6):
-        delay = 0.5
+    async def request(self, cmds, *, public_folder=None):
         headers = {"Content-Type": "application/json"}
         params = {"id": self.seq}
         self.seq += 1
-        if self.sid:
+        if public_folder is not None:
+            params["n"] = public_folder
+        elif self.sid:
             params["sid"] = self.sid
-        for attempt in range(retries):
-            try:
+        try:
+            r = await self.http.post(API_URL, params=params, json=cmds, headers=headers, timeout=90)
+            if r.status_code == 402 and r.headers.get("X-Hashcash"):
+                # Respond once to an explicit protocol challenge.
+                headers["X-Hashcash"] = await asyncio.to_thread(solve_hashcash, r.headers["X-Hashcash"])
                 r = await self.http.post(API_URL, params=params, json=cmds, headers=headers, timeout=90)
-                if r.status_code == 402 and r.headers.get("X-Hashcash"):
-                    headers["X-Hashcash"] = await asyncio.to_thread(solve_hashcash, r.headers["X-Hashcash"])
-                    continue
-                data = r.json() if r.status_code == 200 else -3
-            except (httpx.HTTPError, ValueError):
-                data = -3
-            if isinstance(data, int):
-                if data in (-3, -4) and attempt < retries - 1:
-                    await asyncio.sleep(delay)
-                    delay *= 2
-                    continue
-                raise MegaError(data)
-            return data
-        raise MegaError(-3)
+            if r.status_code != 200:
+                raise MegaError(-4 if r.status_code == 429 else -11 if r.status_code in (401, 403) else -3)
+            data = r.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise MegaError(-3) from exc
+        if isinstance(data, int):
+            raise MegaError(data)
+        if not isinstance(data, list) or len(data) != len(cmds):
+            raise MegaError(-3)
+        for cmd, result in zip(cmds, data):
+            if not isinstance(result, int) or result >= 0:
+                continue
+            # A missing or inaccessible node fails only that individual rename.
+            if cmd["a"] == "a" and result in (-9, -11):
+                continue
+            raise MegaError(result)
+        return data
 
     async def login(self, email, password, mfa=None):
         email = email.strip().lower()
@@ -201,42 +208,31 @@ class MegaClient:
             "i": self.req_id,
         }
 
-    async def rename_many(self, items, batch=150, concurrency=1, on_progress=None):
-        """Rename many nodes using batched API calls in parallel. Returns (ok_items, failed_count)."""
-        sem = asyncio.Semaphore(concurrency)
+    async def rename_many(self, items, batch=150, on_progress=None, cancel_event=None):
+        """Send one batch at a time. Never replay an uncertain write."""
         ok, failed = [], 0
-
-                async def send(chunk):
-            try:
-                res = await self.request([self._rename_cmd(n, new) for n, new in chunk])
-            except MegaError:
-                raise
-
-            good, bad, retry = [], 0, []
-            for item, r in zip(chunk, res):
-                if r == 0:
-                    good.append(item)
-                elif r in (-3, -4):
-                    retry.append(item)
+        for start in range(0, len(items), batch):
+            if cancel_event and cancel_event.is_set():
+                raise asyncio.CancelledError
+            chunk = items[start:start + batch]
+            results = await self.request([self._rename_cmd(n, new) for n, new in chunk])
+            for (node, new), result in zip(chunk, results):
+                if result == 0:
+                    node.name = new
+                    node.attrs = dict(node.attrs, n=new)
+                    ok.append((node, new))
                 else:
-                    bad += 1
-            return good, bad + max(0, len(chunk) - len(res)), retry
-
-        async def run(chunk):
-            nonlocal failed
-            async with sem:
-                good, bad, retry = await send(chunk)
-                if retry:
+                    failed += 1
+            if on_progress:
+                await on_progress(start + len(chunk), len(items))
+            if start + len(chunk) < len(items):
+                if cancel_event:
+                    try:
+                        await asyncio.wait_for(cancel_event.wait(), timeout=1)
+                    except asyncio.TimeoutError:
+                        pass
+                    else:
+                        raise asyncio.CancelledError
+                else:
                     await asyncio.sleep(1)
-                    g2, b2, r2 = await send(retry)
-                    good, bad = good + g2, bad + b2 + len(r2)
-                ok.extend(good)
-                failed += bad
-                if on_progress:
-                    await on_progress(len(ok) + failed, len(items))
-
-        await asyncio.gather(*(run(items[i:i + batch]) for i in range(0, len(items), batch)))
-        for node, new in ok:
-            node.name = new
-            node.attrs = dict(node.attrs, n=new)
         return ok, failed

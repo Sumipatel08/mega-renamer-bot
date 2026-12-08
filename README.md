@@ -1,6 +1,57 @@
-# MEGA.nz Bulk Files Renamer — Telegram Bot
+<!-- coderabbit-ai-generated:v1 -->
 
-A fast Telegram bot for bulk renaming files in your MEGA.nz cloud. You log in with your existing MEGA account (you don't create a new one). The bot keeps an encrypted session token and never stores your password.
+<!-- coderabbit-ai-generated-section:v1:5421d53a5348309f21bfab8402d7c4b87c82a538bd4177e3c142bca366f0c6c3 -->
+
+# MEGA Unified Bot
+
+One Telegram bot for bulk renaming and for managing multiple MEGA accounts. Authorized users retain the Renamer commands and their own saved sessions. The owner can also manage accounts and files from a private chat.
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:82d7a5db9e96cec516ac18792629051bda57b535d5da22cb9a8d19bb4e1afda1 -->
+
+- Send `/manager` to open the account and folder menu. Add an account with `/addaccount email password [2fa]`, then use `/accounts` to select it.
+- To create a new account for each folder link, set `/prefix`, choose `/jobsettings`, and send `/autocreate on`. Each folder link then creates a new temporary inbox from [mail.tm](https://mail.tm), attempts one MEGA signup and verification, copies the folder, applies the selected rename options, and returns a share link when all steps succeed. Send `/autocreate off` to restore normal link handling; `/cancelauto` requests cancellation.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a3f3e9c0dec4bb2cabb47c476e14e12d14bdf15fe0c036d0786d3e8db7e55157 -->
+
+- Signup attempts are separated by at least two minutes and API errors stop processing rather than trigger a retry. Up to ten folder messages can wait in memory while a job runs; queued messages are lost if the bot restarts. A failure or cancellation switches automatic mode OFF and stops queued messages. Inspect the account and destination before enabling it again.
+- The mailbox token and generated account password exist only in process memory while a job runs. They are not saved. Temporary inboxes can expire, and if the stored MEGA session expires the generated account may become inaccessible. mail.tm can access verification emails. MEGA may reject or lock accounts; its terms prohibit multiple free accounts.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- /coderabbit-ai-generated:v1 -->
+- Browse and select a save folder with `/folders`. Paste a file or folder MEGA link in the owner's private chat to copy it. Copied items include a share link when MEGA permits sharing.
+- Use `/search name` to find items and `/auto` to choose the account with the most available space for imports. File and folder actions include rename, move, share, and move to Rubbish Bin.
+- `/prefix` controls bulk rename. `/saveprefix` controls the prefix of newly imported folders. `/renameactive` bulk renames the selected Manager account; `/rename` still uses the normal Renamer session.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:7440a67ab5733e734a774e065af2ba06503d5a1ef706649f14c1d99b706e4270 -->
+
+- To copy a folder into a new account, set `/prefix your prefix`, send `/newjob`, then send one MEGA folder link. Use `/newaccount your@email.com password`, verify the email yourself on MEGA, and send `/verified`. The bot connects that account, copies the folder, adds the prefix, and returns a share link if each step succeeds.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:fab7eb891a01122ba32791e47523f1216747f951bb12cb935da5dc997aedd03a -->
+
+- Use `/jobsettings` to switch renaming of the main folder, subfolders and files on or off independently. Settings are saved and apply to the next new folder job; an already started job keeps its original choices. All three start ON. With all OFF, the folder is copied and shared without renaming, and a prefix is not required.
+- `/newjob all`, `/newjob files` and `/newjob root` remain available as one-job overrides. They do not change saved switches. Prefixing preserves each original name. Existing `/rename` and `/saveprefix` behavior is unchanged.
+
+<!-- /coderabbit-ai-generated:v1 -->
+- Signup credentials are held only in bot memory for up to 30 minutes and cleared after verification or `/cancelnewaccount`; they are not saved to MongoDB. The pending folder job expires after one hour and is lost if the bot restarts. If the account is verified but needs reconnecting before the job expires, use `/addaccount`; `/resumejob` retries the key setup when explicitly requested.
+- Signup requests are spaced by at least two minutes per process and are not retried automatically. If a request or a folder operation has an uncertain outcome, inspect the email and MEGA account before trying again.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+Both command sets share one Telegram poller and serialize work on the same MEGA account. The bot stores encrypted MEGA sessions, never passwords. Reconnect expired Manager sessions explicitly with `/addaccount`. If a copy fails or the response is uncertain, check the destination before trying again.
+
+### Existing data
+
+To retain the Renamer's sessions, settings and jobs, use its existing MongoDB database and `SESSION_SECRET`. The Manager reads its existing account and folder metadata when those collections are in the same database; it does not automatically import from another database or use old stored passwords. Reconnect each account explicitly. Reconnection removes the legacy password field for that account from the database in use.
+
+Based on `mega-renamer-bot` (`f4f490d`) and `Mega_handler` (`c26f3ab`).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## How it works
 ```
@@ -40,22 +91,32 @@ Bot:  ✅ Renamed 235 items
 
 When an unauthorized user tries the bot, the owner gets an access request with an **✅ Authorize** button.
 
-### Keeping your MEGA account safe from "malicious login" locks
-MEGA locks an account when it sees many fresh logins, especially from servers in another country. To reduce this, the bot:
-- logs in **once** with `/login` and reuses the saved session for every `/rename`, so MEGA sees a single login.
-- waits 2 minutes after a failed login before it tries again, so wrong passwords never spam MEGA.
-- closes the session properly on `/logout`.
+<!-- coderabbit-ai-generated:v1 -->
 
-Tips: host the bot on a VPS in the **same country you normally use MEGA from**, don't log in from many bots at once, and turn on 2FA (then send `/login email password 123456`).
+<!-- coderabbit-ai-generated-section:v1:0be0ddd59b264a7385c53f51f77de89686e01bdd49f473eb9c50a25a4368fc89 -->
 
-**Why it's fast:** it uses its own async MEGA client, sends renames in batches of 250 with 6 batches in parallel, and solves MEGA's login security puzzle automatically.
+### MEGA sessions and account locks
+
+Repeated login commands for the same Telegram user and MEGA email reuse the encrypted session. An expired session needs an explicit login. Failed authentication starts a two-minute cooldown for both the Telegram user and the normalized email. Cooldowns are in memory and reset on restart.
+
+Login, rename and logout reject overlapping commands for the same user or email. Renames send at most 150 changes per request, one batch at a time, with a pause between batches. If MEGA signals a rate limit, a block or an uncertain request outcome, the job stops. Inspect the drive before starting another job; earlier writes may have succeeded.
+
+Run one poller per bot token. On a single Linux VPS the standalone worker and dashboard use the same file lock. Containers must mount the same lock directory (as in Compose); isolated hosts or private temporary directories do not coordinate. Set `RUN_BOT=false` for a separate dashboard. Keep the existing Mongo volume, database name and `SESSION_SECRET` across restarts.
+
+Only MEGA can confirm the reason it locked an account. For an incident, record the deployed commit, UTC job/login times, MEGA error codes and the time of the lock notice. Do not share passwords, tokens, session IDs or full request URLs.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:e7f5d984031328591b09dea8c5c5b556b6b1867c29ce1bdbf40d9530826ef343 -->
 
 ## Project layout
 ```
 backend/
   megabot/        # the bot (standalone: python -m megabot)
     crypto.py     # MEGA crypto (AES / key derivation / RSA session)
-    client.py     # async MEGA API client with batched parallel renames
+    client.py     # async MEGA API client with sequential rename batches
     store.py      # MongoDB (user settings, jobs, logs)
     bot.py        # Telegram handlers
   server.py       # optional FastAPI dashboard API (also runs the bot)
@@ -64,19 +125,37 @@ frontend/         # optional React dashboard
 docker-compose.yml
 ```
 
-## Run locally
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:7fbcad63735ae2f5df211bfe793b10e5e5645956afd0ebd5eaeb7443b17a86a0 -->
+
+## Deploy on a Linux VPS
+
+Use one token from [BotFather](https://t.me/BotFather). Find your own Telegram user ID and set it as `OWNER_ID`. Generate a fresh Fernet key for a new database, or keep your current key if reusing the Renamer database.
+
+```bash
+cp backend/env.example backend/.env
+# Edit backend/.env to set TELEGRAM_BOT_TOKEN, OWNER_ID and SESSION_SECRET
+docker compose up -d --build
+docker compose logs -f bot
+```
+
+For a standalone installation with a running MongoDB instance:
+
 ```bash
 cd backend
-pip install "python-telegram-bot==21.6" pycryptodome httpx motor cryptography python-dotenv
-cp .env.example .env
+pip install -r requirements-bot.txt
+cp env.example .env
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+# Edit .env, including MONGO_URL and SESSION_SECRET, before starting
 python -m megabot
 ```
 
-## Docker
-```bash
-cp backend/.env.example backend/.env   # edit values
-docker compose up -d --build
-```
+Stop the old bot processes before starting the combined bot with an existing token.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Web dashboard (optional)
 `backend/server.py` runs the bot inside the API process and serves `/api/status`, `/api/stats`, `/api/jobs` and `/api/logs`. The React app in `frontend/` shows that data.

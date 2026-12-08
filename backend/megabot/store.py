@@ -19,6 +19,10 @@ class Store:
 
     async def ensure_indexes(self):
         await self.db.bot_users.create_index("tg_id", unique=True)
+        await self.db.mega_accounts.create_index("email", name="email", unique=True)
+        await self.db.mega_accounts.create_index("id", name="id", unique=True)
+        await self.db.mega_accounts.create_index("created_at", name="created_at")
+        await self.db.share_keys.create_index([("acc", 1), ("h", 1)], name="acc_h", unique=True)
         await self.db.rename_jobs.create_index([("created_at", -1)])
         await self.db.rename_jobs.create_index([("tg_id", 1), ("created_at", -1)])
         await self.db.bot_logs.create_index([("ts", -1)])
@@ -32,9 +36,12 @@ class Store:
             {"tg_id": tg_id}, {"$set": fields, "$setOnInsert": {"created_at": now_iso()}}, upsert=True
         )
 
-    async def save_session(self, tg_id, email, client):
+    def encode_session(self, client):
         blob = json.dumps({"sid": client.sid, "mk": client.master_key, "uh": client.user_handle})
-        await self.update_user(tg_id, email=email, session=self.fernet.encrypt(blob.encode()).decode())
+        return self.fernet.encrypt(blob.encode()).decode()
+
+    async def save_session(self, tg_id, email, client):
+        await self.update_user(tg_id, email=email, session=self.encode_session(client))
 
     def decode_session(self, user):
         try:

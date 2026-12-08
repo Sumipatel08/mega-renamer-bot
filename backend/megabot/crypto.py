@@ -3,6 +3,7 @@ import hashlib
 import json
 import math
 import struct
+import time
 
 from Crypto.Cipher import AES
 
@@ -96,11 +97,13 @@ def solve_hashcash(challenge):
     threshold = min((((easiness & 63) << 1) + 1) << ((easiness >> 6) * 7 + 3), 0xFFFFFFFF)
     buf = bytearray(4) + token * 262144
     prefix = 0
-    while True:
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
         buf[:4] = struct.pack("<I", prefix)
         if struct.unpack(">I", hashlib.sha256(buf).digest()[:4])[0] <= threshold:
             return f"1:{token_b64}:{b64url_encode(bytes(buf[:4]))}"
         prefix += 1
+    raise ValueError("MEGA challenge timed out")
 
 
 def mpi_to_int(b):

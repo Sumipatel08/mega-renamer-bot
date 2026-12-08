@@ -1,11 +1,11 @@
 import { useState } from "react";
 
 const TABS = {
-  docker: ["cp backend/.env.example backend/.env", "# set TELEGRAM_BOT_TOKEN", "docker compose up -d --build"],
+  docker: ["cp backend/env.example backend/.env", "# set TELEGRAM_BOT_TOKEN", "docker compose up -d --build"],
   python: [
     "cd backend",
-    'pip install "python-telegram-bot==21.6" pycryptodome httpx motor cryptography python-dotenv',
-    "cp .env.example .env",
+    "pip install -r requirements-bot.txt",
+    "cp env.example .env",
     "python -m megabot",
   ],
   env: [
@@ -13,10 +13,10 @@ const TABS = {
     "OWNER_ID=<your Telegram user id>",
     "MONGO_URL=mongodb://localhost:27017",
     "DB_NAME=megabot",
-    
+    "SESSION_SECRET=<Fernet key>",
     "RUN_BOT=true   # false if bot runs elsewhere",
   ],
-  botfather: ["1. Open t.me/BotFather → /newbot", "2. Pick a name + username", "3. Copy token into TELEGRAM_BOT_TOKEN", "4. Send /prefix @YourChannel [TG]", "5. Send /rename email password"],
+  botfather: ["1. Open t.me/BotFather → /newbot", "2. Pick a name + username", "3. Copy token into TELEGRAM_BOT_TOKEN", "4. Send /login email password in the private bot chat", "5. Set /prefix, then send /rename", "6. Use /manager to manage accounts as the owner"],
 };
 
 export default function DeployGuide() {
@@ -33,7 +33,7 @@ export default function DeployGuide() {
       <pre className="bg-[#030712] border border-slate-800 rounded-xl mono text-xs p-4 text-sky-300 overflow-x-auto scroll-thin" data-testid="deploy-guide-content">
         {TABS[tab].map((l) => (l.startsWith("#") || /^\d\./.test(l) ? l : `$ ${l}`)).join("\n")}
       </pre>
-      <p className="text-xs text-slate-500 mt-3">You don't create a new MEGA account. Each user renames with their own existing account. Email and password are used once and never stored.</p>
+      <p className="text-xs text-slate-500 mt-3">The bot saves encrypted MEGA sessions. It does not store passwords. Use /manager in the owner's private chat for account and file management.</p>
     </section>
   );
 }

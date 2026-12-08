@@ -1,4 +1,5 @@
 import asyncio
+from functools import wraps
 import html
 import logging
 import os
@@ -12,6 +13,7 @@ from telegram.error import BadRequest
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 
 from .client import MegaClient, MegaError
+from .manager import MANAGER_COMMANDS, attach_manager
 
 log = logging.getLogger("megabot")
 ON, OFF = "✅ Enabled", "🚫 Disabled"
@@ -78,12 +80,42 @@ def settings_keyboard(user):
     ]])
 
 
+def account_operation(fn):
+    @wraps(fn)
+    async def guarded(self, update, ctx):
+        if fn.__name__ in ("login", "rename"):
+            try:
+                await update.effective_message.delete()
+            except Exception:
+                pass
+        uid = update.effective_user.id
+        lock = self.locks.setdefault(uid, asyncio.Lock())
+        busy = "⏳ A MEGA operation is already running. Please wait for it to finish."
+        if lock.locked():
+            return await self.send(update, busy)
+        async with lock:
+            u = await self.user(update)
+            emails = {u.get("email", "").strip().lower()}
+            if fn.__name__ != "logout" and len(ctx.args) >= 2:
+                emails.add(ctx.args[0].strip().lower())
+            emails.discard("")
+            if emails & self.busy_accounts:
+                return await self.send(update, busy)
+            self.busy_accounts.update(emails)
+            try:
+                return await fn(self, update, ctx, u)
+            finally:
+                self.busy_accounts.difference_update(emails)
+    return guarded
+
+
 class MegaRenamerBot:
     def __init__(self, store, owner_id):
         self.store = store
         self.owner_id = owner_id
         self.http = httpx.AsyncClient(limits=httpx.Limits(max_connections=20), timeout=90)
         self.locks = {}
+        self.busy_accounts = set()
         self.notified = {}
         self.fail_until = {}
 
@@ -127,7 +159,7 @@ class MegaRenamerBot:
         return wrapped
 
     async def start(self, update: Update, ctx):
-        await self.send(update, HELP + (OWNER_HELP if self.is_owner(update) else ""))
+        await self.send(update, HELP + (OWNER_HELP + "\n/manager — manage accounts, folders and MEGA links" if self.is_owner(update) else ""))
 
     async def my_id(self, update: Update, ctx):
         await self.send(update, f"🆔 Your ID: <code>{update.effective_user.id}</code>")
@@ -167,12 +199,8 @@ class MegaRenamerBot:
         await q.answer("Updated")
         await q.edit_message_text(f"⚙️ <b>Settings</b>\n{LINE}\n{summary(u)}", parse_mode=ParseMode.HTML, reply_markup=settings_keyboard(u))
 
-    async def rename(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-        try:
-            await update.effective_message.delete()
-        except Exception:
-            pass
-        u = await self.user(update)
+    @account_operation
+    async def rename(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE, u):
         if len(ctx.args) < 2 and not u.get("session"):
             await self.send(update, "🔐 Log in once first: /login <code>email password [2fa]</code>\nAfter that, just send /rename.")
             return
@@ -180,14 +208,9 @@ class MegaRenamerBot:
             await self.send(update, "❌ Set a prefix first: /prefix <code>@YourChannel [TG]</code>")
             return
         tg = update.effective_user
-        lock = self.locks.setdefault(tg.id, asyncio.Lock())
-        if lock.locked():
-            await self.send(update, "⏳ A rename is already running. Please wait for it to finish.")
-            return
-        async with lock:
-            await self.run_rename(update, ctx, u, tg)
+        await self.run_rename(update, ctx, u, tg)
 
-    async def run_rename(self, update, ctx, u, tg):
+    async def run_rename(self, update, ctx, u, tg, *, get_client=None, expire_session=None):
         prefix, folders, swap = u["prefix"], bool(u.get("folders")), bool(u.get("swap"))
         status = await self.send(update, "🔐 Connecting to MEGA…")
         t0 = time.perf_counter()
@@ -199,8 +222,9 @@ class MegaRenamerBot:
             last[0] = time.perf_counter()
             await self.safe_edit(status, f"⚡ <b>Renaming…</b>\n<code>{bar(done, total)}</code> {done * 100 // total}%\n{done}/{total} items")
 
+        client = None
         try:
-            client = await self.get_client(update, ctx, u)
+            client = await get_client() if get_client else await self.get_client(update, ctx, u)
             if not client:
                 await self.safe_edit(status, "⏳ Too many failed logins. Wait a couple of minutes before trying again (this protects your MEGA account).")
                 return
@@ -211,11 +235,15 @@ class MegaRenamerBot:
                 await self.safe_edit(status, f"⚡ <b>Renaming…</b>\n<code>{bar(0, len(items))}</code> 0%\n0/{len(items)} items")
             ok, failed = await client.rename_many(items, on_progress=progress) if items else ([], 0)
         except MegaError as e:
-            if e.code == -15:
-                await self.store.logout(tg.id)
-                await self.safe_edit(status, "❌ Your MEGA session expired. Log in again with /login <code>email password</code>")
+            if e.code == -15 and (client or len(ctx.args) < 2):
+                if expire_session:
+                    await expire_session()
+                else:
+                    await self.store.logout(tg.id)
+                command = "/addaccount" if expire_session else "/login"
+                await self.safe_edit(status, f"❌ Your MEGA session expired. Log in again with {command} <code>email password [2fa]</code>")
             else:
-                await self.safe_edit(status, f"❌ {html.escape(str(e))}")
+                await self.safe_edit(status, f"❌ {html.escape(str(e))}. Stopped. Check your drive; some changes may already have been applied.")
             await self.store.log("WARN", f"tg:{tg.id} rename failed ({e})")
             return
         except Exception as e:
@@ -235,36 +263,49 @@ class MegaRenamerBot:
 
     async def mega_login(self, tg_id, args):
         """Full login (rate-limited). Saves the session so MEGA sees a single login, not one per rename."""
-        if time.time() < self.fail_until.get(tg_id, 0):
+        return await self.authenticate(tg_id, args, save=lambda email, client: self.store.save_session(tg_id, email, client))
+
+    async def authenticate(self, tg_id, args, *, save):
+        email = args[0].strip().lower()
+        if time.time() < max(self.fail_until.get(tg_id, 0), self.fail_until.get(email, 0)):
             return None
         client = MegaClient(self.http)
         try:
             await client.login(args[0], args[1], args[2] if len(args) > 2 else None)
-        except MegaError:
-            self.fail_until[tg_id] = time.time() + LOGIN_COOLDOWN
+        except MegaError as e:
+            self.fail_until[email] = self.fail_until[tg_id] = time.time() + LOGIN_COOLDOWN
+            await self.store.log("WARN", f"tg:{tg_id} MEGA login failed (code {e.code})")
             raise
-        await self.store.save_session(tg_id, args[0].lower(), client)
+        await save(email, client)
         await self.store.log("INFO", f"tg:{tg_id} logged in to MEGA (session saved)")
         return client
 
     async def get_client(self, update, ctx, u):
         tg_id = update.effective_user.id
         sess = self.store.decode_session(u)
-        if sess and (len(ctx.args) < 2 or ctx.args[0].lower() == u.get("email")):
+        if sess and (len(ctx.args) < 2 or ctx.args[0].strip().lower() == u.get("email")):
             return MegaClient(self.http, sess["sid"], sess["mk"], sess["uh"])
-        return await self.mega_login(tg_id, ctx.args)
+        if len(ctx.args) < 2:
+            raise MegaError(-15)
+        client = await self.mega_login(tg_id, ctx.args)
+        if client and sess:
+            try:
+                await MegaClient(self.http, sess["sid"], sess["mk"], sess["uh"]).request([{"a": "sml"}])
+            except MegaError:
+                await self.store.log("WARN", f"tg:{tg_id} previous session closure unconfirmed")
+        return client
 
-    async def login(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-        try:
-            await update.effective_message.delete()
-        except Exception:
-            pass
+    @account_operation
+    async def login(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE, u):
         if len(ctx.args) < 2:
             await self.send(update, "Usage: /login <code>email password [2fa]</code>")
             return
+        if ctx.args[0].strip().lower() == u.get("email") and self.store.decode_session(u):
+            await self.send(update, "✅ Already have a saved session for this account. Send /rename.")
+            return
         status = await self.send(update, "🔐 Logging in to MEGA…")
         try:
-            client = await self.mega_login(update.effective_user.id, ctx.args)
+            client = await self.get_client(update, ctx, u)
         except MegaError as e:
             await self.safe_edit(status, f"❌ Login failed: {html.escape(str(e))}\nWait 2 minutes before trying again.")
             return
@@ -273,16 +314,17 @@ class MegaRenamerBot:
             return
         await self.safe_edit(status, "✅ <b>Logged in.</b> Your message was deleted and the session was saved securely.\nNow just send /rename. No more logins needed.")
 
-    async def logout(self, update: Update, ctx):
-        u = await self.user(update)
+    @account_operation
+    async def logout(self, update: Update, ctx, u):
+        closed = True
         sess = self.store.decode_session(u)
         if sess:
             try:
-                await MegaClient(self.http, sess["sid"], sess["mk"], sess["uh"]).request([{"a": "sml"}], retries=1)
-            except Exception:
-                pass
+                await MegaClient(self.http, sess["sid"], sess["mk"], sess["uh"]).request([{"a": "sml"}])
+            except MegaError as e:
+                closed = e.code == -15
         await self.store.logout(update.effective_user.id)
-        await self.send(update, "👋 Logged out. Your MEGA session was closed and removed.")
+        await self.send(update, "👋 Logged out. Your saved session was removed." + ("" if closed else " MEGA did not confirm closure; check your active sessions."))
 
     async def safe_edit(self, msg, text):
         try:
@@ -376,7 +418,7 @@ COMMANDS = [
     ("login", "Login to MEGA once"), ("prefix", "Set your prefix"), ("rename", "Rename everything"), ("logout", "Logout"), ("settings", "Settings panel"),
     ("folder", "Toggle folder rename"), ("swap", "Toggle keep-old-name mode"), ("id", "Show your ID"), ("start", "Help"),
 ]
-OWNER_COMMANDS = COMMANDS + [
+OWNER_COMMANDS = COMMANDS + list(MANAGER_COMMANDS.items()) + [
     ("auth", "Authorize a user"), ("unauth", "Remove a user"), ("users", "List users"), ("stats", "Bot stats"),
 ]
 
@@ -398,6 +440,7 @@ def build_application(token, store, owner_id):
         app.add_handler(CommandHandler(name, bot.guard(fn, owner_only=True)))
     app.add_handler(CallbackQueryHandler(bot.on_toggle, pattern=r"^toggle:(folders|swap)$"))
     app.add_handler(CallbackQueryHandler(bot.on_auth_button, pattern=r"^auth:\d+$"))
+    attach_manager(app, bot)
     app.add_error_handler(bot.on_error)
 
     async def post_init(application):
@@ -407,6 +450,10 @@ def build_application(token, store, owner_id):
         except Exception as e:
             log.warning("owner command menu not set (owner must /start the bot first): %s", e)
     app.post_init = post_init
+    async def post_shutdown(application):
+        await bot.http.aclose()
+
+    app.post_shutdown = post_shutdown
     return app
 
 
