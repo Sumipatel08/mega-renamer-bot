@@ -196,7 +196,15 @@ def test_renameactive_uses_selected_session():
     run(check)
 
 
-def test_public_folder_import_reuses_listing_and_encrypts_for_destination():
+@pytest.mark.parametrize("reply, expected", [
+    ({"f": [{"h": "NEW", "p": "SAVETO12"}]}, "saved"),
+    (["sequence", {"f": [{"h": "NEW", "p": "SAVETO12"}]}], "saved"),
+    ([], "saved"),
+    (["sequence", {"e": []}], "saved"),
+    (["sequence", {"e": {"0": -17}}], "quota"),
+    ({"f": []}, "uncertain"),
+])
+def test_save_public_folder_resolves_copy_and_never_retries(reply, expected):
     async def flow():
         share_key = [9, 10, 11, 12]
         node_key = [5, 6, 7, 8]
@@ -204,8 +212,11 @@ def test_public_folder_import_reuses_listing_and_encrypts_for_destination():
         public_handle = "ABCDEFGH"
         dest_handle = "SAVETO12"
         calls = []
+        attrs = {"n": "Example folder"}
+        copied = False
 
         def respond(req):
+            nonlocal copied
             cmd, = json.loads(req.content)
             calls.append(cmd["a"])
             if cmd["a"] == "f" and "n" in req.url.params:
@@ -213,22 +224,46 @@ def test_public_folder_import_reuses_listing_and_encrypts_for_destination():
                 assert "sid" not in req.url.params
                 return httpx.Response(200, json=[{"f": [
                     {"t": 1, "h": "FOLDER01", "p": "", "k": f"{public_handle}:{a32_to_b64(encrypt_key(node_key, share_key))}",
-                     "a": b64url_encode(encrypt_attr({"n": "Example folder"}, node_key))}
+                     "a": b64url_encode(encrypt_attr(attrs, node_key))}
                 ]}])
             if cmd["a"] == "f":
-                return httpx.Response(200, json=[{"f": [{"h": dest_handle, "t": 2}]}])
+                files = [{"h": dest_handle, "t": 2}]
+                if copied and expected == "saved":
+                    files.append({
+                        "h": "NEW", "t": 1, "p": dest_handle, "u": "owner",
+                        "k": "owner:" + a32_to_b64(encrypt_key(node_key, master_key)),
+                        "a": b64url_encode(encrypt_attr(attrs, node_key)),
+                    })
+                return httpx.Response(200, json=[{"f": files}])
             assert cmd["a"] == "p" and cmd["t"] == dest_handle
             assert req.url.params["sid"] == "saved"
             assert cmd["n"][0]["k"] == a32_to_b64(encrypt_key(node_key, master_key))
-            return httpx.Response(200, json=[{"f": [{"h": "NEW", "p": dest_handle}]}])
+            copied = True
+            return httpx.Response(200, json=[reply])
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
             session = MegaClient(http, "saved", master_key, "owner")
             url = f"https://mega.nz/folder/{public_handle}#{a32_to_b64(share_key)}"
-            nodes = await ms.run(session, ms.public_folder_nodes, url)
-            assert ms.folder_info(nodes)["name"] == "Example folder"
-            assert await ms.run(session, ms.import_folder_link, url, dest_handle, nodes) == "NEW"
-        assert calls == ["f", "p"]
+            manager = Manager(SimpleNamespace(store=SimpleNamespace(db=None)))
+            acc = {"id": "one", "label": "Test", "save_folder": dest_handle}
+            manager.account_client = AsyncMock(return_value=session)
+            manager.refresh_storage = AsyncMock(return_value={"used": 0, "total": 1000})
+            manager.get_state = AsyncMock(return_value={})
+            manager.get_share_link = AsyncMock(return_value="https://mega.nz/folder/PUBLIC02#synthetic")
+            req, _ = update()
+            result = await manager.save_link(req, url, account=acc)
+            message = req.message.reply_text.return_value.edit_text.call_args.args[0]
+
+            if expected == "saved":
+                assert result is True
+                assert "https://mega.nz/folder/PUBLIC02#synthetic" in message
+                manager.get_share_link.assert_awaited_once_with(acc, "NEW", expected_count=1)
+            else:
+                assert not result
+                assert ("storage full" if expected == "quota" else "copy outcome is uncertain") in message
+                manager.get_share_link.assert_not_awaited()
+        needs_readback = reply in ([], ["sequence", {"e": []}], {"f": []})
+        assert calls == ["f", "f", "p"] + (["f"] if needs_readback else [])
     asyncio.run(flow())
 
 

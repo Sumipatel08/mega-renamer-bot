@@ -22,6 +22,10 @@ LINK_RE = re.compile(
 )
 
 
+class FolderCopyError(ValueError):
+    """A folder-copy failure with a message safe to show in Telegram."""
+
+
 async def begin_signup(client, email, password, name):
     """Start a single MEGA signup; email verification is performed by the owner."""
     mk, ek, challenge = (bytes_to_a32(os.urandom(16)) for _ in range(3))
@@ -154,15 +158,15 @@ def public_folder_nodes(m, url):
     for n in data["f"]:
         raw_key = n.get("k")
         if n.get("t") not in (0, 1) or not isinstance(raw_key, str) or not raw_key:
-            raise ValueError("A shared node key is unavailable")
+            raise FolderCopyError("A shared node key is unavailable")
         key_part = raw_key.split("/")[0]
         encoded = key_part.split(":", 1)[-1]
         if not encoded:
-            raise ValueError("A shared node key is unavailable")
+            raise FolderCopyError("A shared node key is unavailable")
         key = decrypt_key(base64_to_a32(encoded), folder_key)
         attrs = decrypt_attr(base64_url_decode(n["a"]), _name_key(key))
         if not attrs or "n" not in attrs:
-            raise ValueError("A shared node could not be decrypted")
+            raise FolderCopyError("A shared node could not be decrypted")
         nodes.append({**n, "key": key, "name": attrs["n"], "_attrs": attrs})
     return nodes
 
@@ -173,7 +177,7 @@ def folder_link_info(m, url):
 
 def folder_info(nodes):
     if not nodes:
-        raise ValueError("Empty MEGA folder response")
+        raise FolderCopyError("MEGA returned an empty source folder listing")
     ids = {n["h"] for n in nodes if n["t"] == 1}
     root = next((n for n in nodes if n["p"] not in ids), nodes[0])
     files = [n for n in nodes if n["t"] == 0]
@@ -210,10 +214,10 @@ def _source_tree_signature(nodes):
     source = {node["h"]: node for node in nodes}
     roots = [node["h"] for node in nodes if node.get("p") not in source]
     if len(source) != len(nodes) or len(roots) != 1 or source[roots[0]].get("t") != 1:
-        raise ValueError("Source folder root is ambiguous")
+        raise FolderCopyError("The source folder root is ambiguous")
     signature, count = _tree_signature(source, roots[0], public=True)
     if count != len(source):
-        raise ValueError("Source folder tree is incomplete")
+        raise FolderCopyError("The source folder tree is incomplete")
     return signature, count
 
 
@@ -231,7 +235,7 @@ def _resolve_copied_root(m, dest, before, source_signature):
         if actual_count == count and actual == signature:
             candidates.append(handle)
     if len(candidates) != 1:
-        raise ValueError("MEGA copy outcome is uncertain; inspect the destination")
+        raise FolderCopyError("MEGA copy outcome is uncertain")
     return candidates[0]
 
 
@@ -249,14 +253,27 @@ def import_folder_link(m, url, dest=None, nodes=None, require_root=False):
     before = set(m.get_files()) if require_root else None
     dest = dest or m._root_node_id()
     res = m._api_request({"a": "p", "t": dest, "n": items, "v": 3, "i": m.request_id, "sm": 1})
+    # PutNodes can wrap its response in [sequence tag, payload].
+    if isinstance(res, list) and len(res) == 2 and (isinstance(res[0], str) or res[0] == 0):
+        res = res[1]
     if isinstance(res, int) and res < 0:
-        raise ValueError(f"MEGA error {res}")
+        raise MegaError(res)
+    if isinstance(res, dict):
+        errors = res.get("e", [])
+        codes = errors.values() if isinstance(errors, dict) else errors
+        if not isinstance(errors, (list, dict)):
+            raise FolderCopyError("MEGA returned an unrecognized folder copy result")
+        for code in codes:
+            if type(code) is int and code < 0:
+                raise MegaError(code)
+            if type(code) is not int or code != 0:
+                raise FolderCopyError("MEGA returned an unrecognized folder copy result")
     if require_root:
-        if res == []:
+        if res == [] or (isinstance(res, dict) and not res.get("f")):
             return _resolve_copied_root(m, dest, before, source_signature)
         roots = [node["h"] for node in res.get("f", []) if node.get("p") == dest] if isinstance(res, dict) else []
         if len(roots) != 1:
-            raise ValueError("MEGA did not return exactly one copied root folder")
+            raise FolderCopyError("MEGA did not return exactly one copied root folder")
         return roots[0]
     return _new_handle(res, dest)
 

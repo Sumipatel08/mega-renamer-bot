@@ -113,6 +113,8 @@ def describe(error):
         if error.code == -15:
             return "Session expired. Reconnect with /addaccount email password [2fa]."
         return str(error)
+    if isinstance(error, ms.FolderCopyError):
+        return str(error)
     return "The operation could not be completed"
 
 
@@ -807,17 +809,17 @@ class Manager:
             await msg.edit_text(f"Save ho raha hai: {li['name']} ({gb(li['size'])}){extra}{warn}...")
             check_cancelled()
             try:
-                if is_job:
+                if is_folder:
                     new_h = await self.run(acc, ms.import_folder_link, url, acc.get("save_folder"), payload, True)
                 else:
-                    new_h = await self.run(acc, ms.import_folder_link if is_folder else ms.import_link, url, acc.get("save_folder"), payload)
+                    new_h = await self.run(acc, ms.import_link, url, acc.get("save_folder"), payload)
             except Exception as e:
                 if isinstance(e, MegaError) and e.code == -17:
                     await msg.edit_text(f"MEGA ne mana kar diya: {acc['label']} ki storage full hai ({gb(free)} khali, chahiye {gb(li['size'])}). /auto ON karo ya dusra account jodo.")
                     return
                 raise
             check_cancelled()
-            expected_count = sum(node.get("t") in (0, 1) for node in payload) if is_job else None
+            expected_count = sum(node.get("t") in (0, 1) for node in payload) if is_folder else None
             if is_job and not expected_count:
                 await msg.edit_text("Folder copy returned an empty source tree. Check the destination.")
                 return False
@@ -869,7 +871,7 @@ class Manager:
             share = ""
             if new_h:
                 try:
-                    if is_job:
+                    if is_folder:
                         link = await self.get_share_link(acc, new_h, expected_count=expected_count)
                     else:
                         link = await self.get_share_link(acc, new_h)
