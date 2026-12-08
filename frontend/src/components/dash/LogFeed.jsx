@@ -1,40 +1,14 @@
 import { useState } from "react";
-import { Pause, Play, Terminal } from "lucide-react";
-
+import { Pause, Play, Radio } from "lucide-react";
 const LEVELS = ["ALL", "INFO", "WARN", "ERROR"];
-const LEVEL_COLOR = { INFO: "text-sky-400", WARN: "text-amber-400", ERROR: "text-red-400" };
-
-export default function LogFeed({ logs }) {
+export default function LogFeed({ logs, failed }) {
   const [level, setLevel] = useState("ALL");
   const [paused, setPaused] = useState(null);
-  const source = paused || logs;
-  const rows = source.filter((l) => level === "ALL" || l.level === level);
-
-  return (
-    <section className="panel p-5 h-full flex flex-col" data-testid="live-log-panel">
-      <div className="flex items-center justify-between mb-3">
-        <h2 className="text-lg font-bold tracking-tight flex items-center gap-2"><Terminal size={16} className="text-rose-500" /> Live logs</h2>
-        <button onClick={() => setPaused(paused ? null : logs)} data-testid="log-pause-toggle"
-          className="flex items-center gap-1 text-xs rounded-full border border-slate-700 px-3 py-1 hover:bg-slate-800 transition-colors">
-          {paused ? <><Play size={12} /> Resume</> : <><Pause size={12} /> Pause</>}
-        </button>
-      </div>
-      <div className="flex gap-1 mb-3">
-        {LEVELS.map((l) => (
-          <button key={l} onClick={() => setLevel(l)} data-testid={`log-level-${l.toLowerCase()}`}
-            className={`text-[11px] mono rounded px-2 py-0.5 transition-colors ${level === l ? "bg-rose-600 text-white" : "text-slate-400 hover:bg-slate-800"}`}>{l}</button>
-        ))}
-      </div>
-      <div className="bg-[#030712] border border-slate-800 rounded-xl mono text-xs p-4 h-[380px] overflow-y-auto scroll-thin space-y-1.5" data-testid="log-feed">
-        {rows.map((l) => (
-          <div key={l.id} className="rise leading-relaxed">
-            <span className="text-slate-600">{new Date(l.ts).toLocaleTimeString()}</span>{" "}
-            <span className={LEVEL_COLOR[l.level]}>{l.level}</span>{" "}
-            <span className="text-slate-300 break-words">{l.msg}</span>
-          </div>
-        ))}
-        {!rows.length && <p className="text-slate-600" data-testid="logs-empty-state">$ waiting for bot activity…</p>}
-      </div>
-    </section>
-  );
+  const source = paused ?? logs;
+  const rows = (source || []).filter((log) => level === "ALL" || log.level === level);
+  return <section className="panel log-panel" data-testid="live-log-panel"><div className="panel-heading"><div><div className="eyebrow">WHAT'S HAPPENING</div><h2>Activity logs</h2><p>Bot ke latest updates.</p></div><span className="live-label"><Radio size={13} /> {paused !== null ? "PAUSED" : failed ? "ISSUE" : logs === null ? "LOADING" : "LIVE"}</span></div>
+    <div className="log-controls"><div className="level-filters" role="group" aria-label="Log level filter">{LEVELS.map((item) => <button key={item} onClick={() => setLevel(item)} aria-pressed={level === item} data-testid={`log-level-${item.toLowerCase()}`} className={level === item ? "selected" : ""}>{item === "ALL" ? "Sabhi" : item}</button>)}</div><button className="pause-button" onClick={() => setPaused(paused !== null ? null : (logs || []))} data-testid="log-pause-toggle">{paused !== null ? <><Play size={13} /> Resume</> : <><Pause size={13} /> Pause</>}</button></div>
+    {failed && logs !== null && <p className="inline-stale">Logs update nahi hue; pichla data dikh raha hai.</p>}
+    <div className="log-feed" data-testid="log-feed">{rows.map((log) => <div className="log-row" key={log.id}><span className="log-time">{new Date(log.ts).toLocaleTimeString()}</span><span className={`log-level ${log.level}`}>{log.level}</span><span className="log-message">{log.msg}</span></div>)}{!rows.length && <p className="log-empty" data-testid="logs-empty-state">{source === null ? (failed ? "Logs load nahi hue." : "Logs load ho rahe hain…") : source.length ? "Is filter mein koi log nahi hai." : "Abhi koi activity nahi hai."}</p>}</div><div className="panel-footer"><span><i className="footer-dot" /> {paused !== null ? "Updates paused" : "Auto refresh on"}</span><span>Har 5 sec</span></div>
+  </section>;
 }
