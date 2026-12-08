@@ -34,7 +34,7 @@ HELP = f"""☁️ <b>MEGA RENAMER</b>
 ⚙️ /settings  ·  📂 /folder  ·  🔁 /swap
 🆔 /id  ·  🚪 /logout
 
-🔒 MEGA session encrypted save hota hai; password store nahi hota.
+🔒 /login ka password save nahi hota. Manager credentials encrypted save hote hain.
 👇 Neeche buttons se guide ya settings kholein."""
 
 OWNER_HELP = f"""
@@ -42,7 +42,7 @@ OWNER_HELP = f"""
 👑 <b>Owner controls</b>
 /manager — accounts aur files manage karein
 /auth <code>user_id</code> · /unauth <code>user_id</code>
-/users · /stats
+/users · /stats · /credentials
 /update · /updatestatus — host updater setup required"""
 
 GUIDE = f"""📘 <b>Quick guide</b>

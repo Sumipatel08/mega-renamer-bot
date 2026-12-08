@@ -843,7 +843,7 @@ def test_autocreate_owner_only_and_settings_persist():
             req, ctx = update(args=["on"])
             await manager.guard(manager.cmd_autocreate)(req, ctx)
             assert (await Manager(bot).get_state())["auto_create"] is True
-            assert "Passwords are not saved" in req.effective_chat.send_message.call_args.args[0]
+            assert "credentials encrypted save honge" in req.effective_chat.send_message.call_args.args[0]
             req, ctx = update(args=["off"])
             await manager.guard(manager.cmd_autocreate)(req, ctx)
             assert (await manager.get_state())["auto_create"] is False

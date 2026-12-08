@@ -17,7 +17,13 @@ One Telegram bot for bulk renaming and for managing multiple MEGA accounts. Auth
 <!-- coderabbit-ai-generated-section:v1:a3f3e9c0dec4bb2cabb47c476e14e12d14bdf15fe0c036d0786d3e8db7e55157 -->
 
 - Signup attempts are separated by at least two minutes and API errors stop processing rather than trigger a retry. Up to ten folder messages can wait in memory while a job runs; queued messages are lost if the bot restarts. A failure or cancellation switches automatic mode OFF and stops queued messages. Inspect the account and destination before enabling it again.
-- The mailbox token and generated account password exist only in process memory while a job runs. They are not saved. Temporary inboxes can expire, and if the stored MEGA session expires the generated account may become inaccessible. mail.tm can access verification emails. MEGA may reject or lock accounts; its terms prohibit multiple free accounts.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:f9a1931715546a8f6ccb411e8e7ac579e5661da06215d02ea446dd8d07d9843d -->
+
+- The generated MEGA email and password are saved encrypted before signup, including for uncertain or failed attempts. The temporary mailbox token is kept only in memory. Temporary inboxes can expire, and account recovery may require the mailbox or 2FA even when the password is saved. mail.tm can access verification emails. MEGA may reject or lock accounts; its terms prohibit multiple free accounts.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 
@@ -44,12 +50,24 @@ One Telegram bot for bulk renaming and for managing multiple MEGA accounts. Auth
 <!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
-- Signup credentials are held only in bot memory for up to 30 minutes and cleared after verification or `/cancelnewaccount`; they are not saved to MongoDB. The pending folder job expires after one hour and is lost if the bot restarts. If the account is verified but needs reconnecting before the job expires, use `/addaccount`; `/resumejob` retries the key setup when explicitly requested.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:d0ab6d7f88a1c2b8e37f6e70ee2fbc5e52469e269ecf5cccc0f5a1711b5dff5e -->
+
+- Manager signup credentials are encrypted before the signup request and remain available in `/credentials` after cancellation or restart. The pending verification state remains in memory for up to 30 minutes; the pending folder job expires after one hour and is lost if the bot restarts. If the account is verified but needs reconnecting before the job expires, use `/addaccount`; `/resumejob` retries the key setup when explicitly requested.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - Signup requests are spaced by at least two minutes per process and are not retried automatically. If a request or a folder operation has an uncertain outcome, inspect the email and MEGA account before trying again.
 
 <!-- /coderabbit-ai-generated:v1 -->
 
-Both command sets share one Telegram poller and serialize work on the same MEGA account. The bot stores encrypted MEGA sessions, never passwords. Reconnect expired Manager sessions explicitly with `/addaccount`. If a copy fails or the response is uncertain, check the destination before trying again.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:fb0aff76f5ab6d0562a0873c7b83278fe8684875c9521f241619100f8132b9d3 -->
+
+Both command sets share one Telegram poller and serialize work on the same MEGA account. Manager credentials and MEGA sessions are encrypted with `SESSION_SECRET` in MongoDB; `/login` for the Renamer alone still does not save passwords. Use `/credentials` in the owner’s private bot chat to view or delete saved Manager credentials. Telegram bot chats are not end-to-end encrypted and revealed messages remain in chat until deleted. `/savecredentials email password` saves an existing managed account’s password without verifying it; 2FA codes are never saved. Previously unsaved passwords cannot be recovered. Keep the MongoDB volume and original `SESSION_SECRET`; losing either can make credentials inaccessible. Reconnect expired Manager sessions explicitly with `/addaccount`. If a copy fails or the response is uncertain, check the destination before trying again.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### Existing data
 

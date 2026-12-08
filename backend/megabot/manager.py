@@ -15,6 +15,7 @@ from telegram.helpers import escape_markdown
 from . import manager_service as ms
 from . import temporary_mail
 from .client import MegaClient, MegaError
+from .credentials import CredentialConflict, CredentialUnavailable, CredentialVault
 from .names import new_name
 
 
@@ -63,6 +64,7 @@ HELP = (
     "🏷 /saveprefix `text` ➥ saved folders ke naam ke aage prefix (/saveprefix off)\n"
     "✏️ /renameactive ➥ selected account mein bulk rename\n"
     "📊 /status ➥ abhi ka account\n"
+    "🔐 /credentials ➥ saved account details (private chat)\n"
     "🖼 /wallpaper ➥ anime wallpaper\n\n"
     "🔗 " + sb("MEGA link bhejo") + " ➥ cloud mein save + aapka share link + rename button"
     + CREDIT
@@ -165,11 +167,11 @@ class Manager:
                 if update.callback_query:
                     await update.callback_query.answer("Owner's private chat only.", show_alert=True)
                 elif handler.__name__ != "on_text" and update.effective_message:
-                    if handler.__name__ in ("cmd_addaccount", "cmd_newaccount"):
+                    if handler.__name__ in ("cmd_addaccount", "cmd_newaccount", "cmd_savecredentials"):
                         await self.delete_credentials(update)
                     await update.effective_message.reply_text("Use this command in the owner's private chat.")
                 return
-            if handler.__name__ in ("cmd_addaccount", "cmd_newaccount"):
+            if handler.__name__ in ("cmd_addaccount", "cmd_newaccount", "cmd_savecredentials"):
                 await self.delete_credentials(update)
             if handler.__name__ == "cmd_cancelauto":
                 await handler(update, ctx)
@@ -201,7 +203,7 @@ class Manager:
                         return
                     # Reserve managed emails to avoid overlap with Renamer operations.
                     emails = {email.strip().lower() for email in await self.db.mega_accounts.distinct("email")}
-                    if handler.__name__ in ("cmd_addaccount", "cmd_newaccount") and ctx.args:
+                    if handler.__name__ in ("cmd_addaccount", "cmd_newaccount", "cmd_savecredentials") and ctx.args:
                         emails.add(ctx.args[0].strip().lower())
                     if handler.__name__ == "cmd_verified" and self.pending_signup:
                         emails.add(self.pending_signup[0])
@@ -234,6 +236,10 @@ class Manager:
             await update.callback_query.answer(msg, show_alert=True)
         else:
             await update.effective_chat.send_message(msg)
+
+    @property
+    def vault(self):
+        return CredentialVault(self.renamer.store)
 
     async def account_client(self, acc):
         data = self.renamer.store.decode_session(acc)
@@ -306,19 +312,40 @@ class Manager:
         if len(ctx.args) not in (2, 3) or "@" not in ctx.args[0]:
             await update.effective_chat.send_message("Use /addaccount email password [2fa] in this private chat.")
             return
-        email = ctx.args[0].strip().lower()
+        email, password = ctx.args[0].strip().lower(), ctx.args[1]
         account = await self.db.mega_accounts.find_one({"email": email}, {"_id": 0})
         owner = await self.renamer.user(update)
-        if account and self.renamer.store.decode_session(account):
-            await update.effective_chat.send_message("This account already has a saved session. Use /accounts.")
-            return
+        reused_manager = bool(account and self.renamer.store.decode_session(account))
+        reused_owner = bool(owner.get("email") == email and self.renamer.store.decode_session(owner))
+        if reused_manager or reused_owner:
+            if not reused_manager:
+                await self.save_account(email, None)
+            try:
+                saved = await self.vault.save(email, password, state="unverified", overwrite=False)
+                note = "Password encrypted save hua; existing session ke saath password verify nahi hua." if saved else "Existing saved credentials rakhe gaye; password dobara verify nahi hua."
+            except CredentialConflict:
+                note = "Existing saved credentials nahi badle. /savecredentials se manually update kar sakte hain."
+            except Exception:
+                note = "Credentials save confirm nahi hua. /savecredentials se dobara save karein."
+            await update.effective_chat.send_message("Account session already saved. Use /accounts. " + note)
+            if reused_manager:
+                return
+        else:
+            credentials_saved = True
 
-        if owner.get("email") == email and self.renamer.store.decode_session(owner):
-            await self.save_account(email, None)
-        elif not await self.renamer.authenticate(update.effective_user.id, ctx.args, save=self.save_account):
-            await update.effective_chat.send_message("MEGA login cooldown is active. Wait two minutes before trying again.")
-            return
-        await update.effective_chat.send_message("Account connected. Use /accounts to select it.")
+            async def save_authenticated(address, client):
+                nonlocal credentials_saved
+                await self.save_account(address, client)
+                try:
+                    await self.vault.save(address, password, state="verified", overwrite=True)
+                except Exception:
+                    credentials_saved = False
+
+            if not await self.renamer.authenticate(update.effective_user.id, ctx.args, save=save_authenticated):
+                await update.effective_chat.send_message("MEGA login cooldown is active. Wait two minutes before trying again.")
+                return
+            note = "Credentials encrypted save hue." if credentials_saved else "Credentials save confirm nahi hua; /savecredentials use karein."
+            await update.effective_chat.send_message("Account connected. Use /accounts to select it. " + note)
         if self.folder_job and self.folder_job.get("url") and self.folder_job.get("email") == email:
             account = await self.db.mega_accounts.find_one({"email": email}, {"_id": 0})
             await self.prepare_signup_and_finish(update, account, await self.account_client(account))
@@ -374,6 +401,14 @@ class Manager:
                              self.renamer.fail_until.get(email, 0)):
             await update.effective_chat.send_message("Wait two minutes before another MEGA login or signup attempt.")
             return
+        try:
+            await self.vault.save(email, password, state="signup_unconfirmed", overwrite=False)
+        except CredentialConflict:
+            await update.effective_chat.send_message("Is email ke liye alag credentials pehle se saved hain. /credentials mein check karein.")
+            return
+        except Exception:
+            await update.effective_chat.send_message("Credentials save confirm nahi hua; signup start nahi kiya. /credentials check karein.")
+            return
         self.signup_after = time.time() + 120
         client = MegaClient(self.renamer.http)
         try:
@@ -383,7 +418,8 @@ class Manager:
             self.clear_folder_job()
             await update.effective_chat.send_message(
                 "MEGA signup request could not be confirmed. Check your email and account before retrying. "
-                "The folder job was cleared. No retry was sent automatically; wait at least two minutes."
+                "The folder job was cleared. Credentials may be saved under /credentials. "
+                "No retry was sent automatically; wait at least two minutes."
             )
             return
         self.pending_signup = (email, password)
@@ -392,8 +428,8 @@ class Manager:
         self.signup_timer = asyncio.get_running_loop().call_later(1800, self.clear_signup)
         await update.effective_chat.send_message(
             "MEGA ko signup request bheji. Apne email par MEGA ka verification link khol kar "
-            "verification complete karo, phir yahan /verified bhejo. Password sirf memory mein "
-            "30 minute tak rahega; restart hone par /addaccount se connect karna hoga."
+            "verification complete karo, phir yahan /verified bhejo. Credentials encrypted save hain; "
+            "pending verification 30 minute mein expire hogi. /credentials se details dekhein."
         )
 
     async def cmd_verified(self, update, ctx):
@@ -402,15 +438,27 @@ class Manager:
             return
         email, password = self.pending_signup
         self.clear_signup()
+        credentials_saved = True
+
+        async def save_verified(address, client):
+            nonlocal credentials_saved
+            await self.save_account(address, client)
+            try:
+                await self.vault.save(address, password, state="verified", overwrite=True)
+            except Exception:
+                credentials_saved = False
+
         client = await self.renamer.authenticate(
-            update.effective_user.id, [email, password], save=self.save_account,
+            update.effective_user.id, [email, password], save=save_verified,
         )
         if not client:
             await update.effective_chat.send_message("Login cooldown active. Wait, then use /addaccount.")
             return
         account = await self.db.mega_accounts.find_one({"email": email}, {"_id": 0})
         await self.set_state(active_account_id=account["id"])
-        await update.effective_chat.send_message("Verified account connected and selected.")
+        await update.effective_chat.send_message(
+            "Verified account connected and selected." + (" Credentials encrypted save hue." if credentials_saved else " Credentials update confirm nahi hua; /credentials check karein.")
+        )
         await self.prepare_signup_and_finish(update, account, client)
 
     async def cmd_resumejob(self, update, ctx):
@@ -426,7 +474,7 @@ class Manager:
     async def cmd_cancelnewaccount(self, update, ctx):
         self.clear_signup()
         self.clear_folder_job()
-        await update.effective_chat.send_message("Pending signup and folder job cleared. Existing MEGA accounts were not changed.")
+        await update.effective_chat.send_message("Pending signup and folder job cleared. Existing MEGA accounts were not changed. Saved credentials remain available under /credentials.")
 
     async def job_settings(self):
         saved = (await self.get_state()).get("job_rename")
@@ -485,7 +533,7 @@ class Manager:
         return (
             "Auto-create ON: each MEGA folder link starts one new account using a temporary mailbox from https://mail.tm. "
             "Set /prefix and /jobsettings first. The email service can access verification messages. "
-            "Passwords are not saved; if the session expires, the account may be inaccessible. "
+            "MEGA credentials encrypted save honge; temporary inbox expire ho sakta hai. "
             "MEGA may reject or lock accounts. Use /cancelauto to stop."
         )
 
@@ -533,6 +581,8 @@ class Manager:
             reserved = True
             password = secrets.token_urlsafe(24)
             await self._auto_wait(0)
+            await self.vault.save(email, password, state="signup_unconfirmed", overwrite=False)
+            await self._auto_wait(0)
             self.signup_after = time.time() + 120
             await ms.begin_signup(MegaClient(self.renamer.http), email, password, email.split("@", 1)[0])
             await status.edit_text("MEGA verification email ka wait ho raha hai…")
@@ -540,8 +590,12 @@ class Manager:
             await self._auto_wait(0)
             await ms.confirm_signup(MegaClient(self.renamer.http), code, email)
             await self._auto_wait(0)
+            async def save_auto(address, client):
+                await self.save_account(address, client)
+                await self.vault.save(address, password, state="verified", overwrite=True)
+
             client = await self.renamer.authenticate(
-                update.effective_user.id, [email, password], save=self.save_account,
+                update.effective_user.id, [email, password], save=save_auto,
             )
             if not client:
                 raise temporary_mail.TemporaryMailError("MEGA login cooldown is active")
@@ -580,7 +634,7 @@ class Manager:
             )
             await status.edit_text(
                 f"Automatic job stopped: {reason}. "
-                "Check the account and destination before retrying; no signup was retried automatically."
+                "Check /credentials, the account and destination before retrying; no signup was retried automatically."
             )
             return False
         finally:
@@ -633,6 +687,88 @@ class Manager:
             update, ctx, u, update.effective_user,
             get_client=selected_client, expire_session=lambda: self.expire_account(acc),
         )
+
+    async def credential_list(self, page=0):
+        rows, page, pages = await self.vault.list_page(page)
+        if not rows:
+            return ("🔐 <b>Saved MEGA credentials</b>\nAbhi koi credentials saved nahi hain. "
+                    "Purane passwords automatically recover nahi hote; managed account ke liye /savecredentials use karein."), None
+        buttons = []
+        for row in rows:
+            try:
+                email = self.vault.decrypt(row.get("email_ciphertext"))
+            except CredentialUnavailable:
+                email = "Unavailable: check SESSION_SECRET"
+            buttons.append([B(f"🔐 {email[:45]}", callback_data=f"cred:v:{row['_id']}")])
+        navigation = []
+        if page > 0:
+            navigation.append(B("⬅️ Previous", callback_data=f"cred:p:{page - 1}"))
+        if page + 1 < pages:
+            navigation.append(B("Next ➡️", callback_data=f"cred:p:{page + 1}"))
+        if navigation:
+            buttons.append(navigation)
+        return (f"🔐 <b>Saved MEGA credentials</b> · {page + 1}/{pages}\n"
+                "Account chunein. Password sirf owner ki private chat mein dikhaya jayega."), K(buttons)
+
+    async def cmd_credentials(self, update, ctx):
+        text, keyboard = await self.credential_list()
+        await update.effective_chat.send_message(text, parse_mode="HTML", reply_markup=keyboard)
+
+    async def cmd_savecredentials(self, update, ctx):
+        if len(ctx.args) != 2 or "@" not in ctx.args[0]:
+            await update.effective_chat.send_message("Use /savecredentials email password in this private chat. 2FA code save nahi hota.")
+            return
+        email, password = ctx.args[0].strip().lower(), ctx.args[1]
+        if not await self.db.mega_accounts.find_one({"email": email}, {"_id": 1}):
+            await update.effective_chat.send_message("Pehle /addaccount se is account ko Manager mein jodein.")
+            return
+        try:
+            await self.vault.save(email, password, state="unverified", overwrite=True)
+        except Exception:
+            await update.effective_chat.send_message("Credentials save confirm nahi hua. /credentials check karein.")
+            return
+        await update.effective_chat.send_message("Credentials encrypted save hue. Password MEGA par verify nahi kiya gaya.")
+
+    async def on_credential_button(self, update, ctx):
+        query = update.callback_query
+        _, action, value = query.data.split(":", 2)
+        await query.answer()
+        if action == "p":
+            text, keyboard = await self.credential_list(int(value))
+            await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
+            return
+        record = await self.vault.get(value)
+        if not record:
+            await query.message.reply_text("Ye credentials ab available nahi hain. /credentials dobara kholein.")
+            return
+        if action == "d":
+            await self.vault.delete(value)
+            await query.edit_message_text("Saved credentials delete ho gaye. MEGA account par koi change nahi hua.")
+            return
+        if action == "r":
+            await query.edit_message_text(
+                "Saved credentials delete karein? MEGA account par koi change nahi hoga.",
+                reply_markup=K([[B("Haan, delete", callback_data=f"cred:d:{value}"),
+                                  B("Nahi", callback_data="cred:p:0")]]),
+            )
+            return
+        try:
+            email = self.vault.decrypt(record.get("email_ciphertext"))
+            password = self.vault.decrypt(record.get("password_ciphertext"))
+        except CredentialUnavailable:
+            await query.message.reply_text("Credentials decrypt nahi hue. Original SESSION_SECRET check karein.")
+            return
+        state = {"verified": "MEGA login verified", "unverified": "Password verify nahi hua", "signup_unconfirmed": "Signup/verification unconfirmed"}.get(record.get("state"), "Verification unknown")
+        try:
+            await query.message.reply_text(
+                f"🔐 <b>MEGA credentials</b>\n📧 Email: <code>{html.escape(email)}</code>\n"
+                f"🔑 Password: <code>{html.escape(password)}</code>\n<b>Status:</b> {state}\n\n"
+                "Telegram bot chat mein yeh message rahega; copy karne ke baad delete kar dein.",
+                parse_mode="HTML", disable_web_page_preview=True,
+                reply_markup=K([[B("🗑 Saved credentials delete karein", callback_data=f"cred:r:{value}")]]),
+            )
+        except Exception:
+            await query.message.reply_text("Credentials message nahi bheja ja saka. /credentials se dobara kholein.")
 
     async def accounts_view(self):
         accs = await self.db.mega_accounts.find({}, {"_id": 0}).sort("created_at", 1).to_list(100)
@@ -1036,6 +1172,8 @@ class Manager:
                         except MegaError as error:
                             if error.code != -15:
                                 raise
+                    if account and account.get("email"):
+                        await self.vault.delete_email(account["email"])
                     await self.db.mega_accounts.delete_one({"id": arg})
                     await self.db.share_keys.delete_many({"acc": arg})
                     await self.db.bot_state.update_one({"_id": "owner", "active_account_id": arg}, {"$unset": {"active_account_id": ""}})
@@ -1063,7 +1201,7 @@ class Manager:
                     await q.edit_message_text("Ye account pehle hi hata diya gaya hai.")
                     return
                 kb = K([[B("Haan, hatao", callback_data=f"rx:{arg}"), B("Nahi", callback_data="accs")]])
-                await q.edit_message_text(f"{acc['label']} ({acc['email']}) bot se hata dein? MEGA par account aur files waise hi rahenge.", reply_markup=kb)
+                await q.edit_message_text(f"{acc['label']} ({acc['email']}) bot se hata dein? Saved credentials bhi delete honge. MEGA par account aur files waise hi rahenge.", reply_markup=kb)
                 return
             acc_id, _, arg = arg.partition(":")
             acc = await self.get_account(acc_id)
@@ -1135,6 +1273,8 @@ MANAGER_COMMANDS = {
     "resumejob": "Resume a waiting folder job",
     "cancelnewaccount": "Cancel pending signup",
     "accounts": "View and switch accounts",
+    "credentials": "View saved MEGA credentials privately",
+    "savecredentials": "Save credentials for a managed account",
     "folders": "Browse MEGA folders and files",
     "newfolder": "Create a folder",
     "auto": "Toggle automatic account selection",
@@ -1161,6 +1301,7 @@ def attach_manager(app, renamer):
     app.add_handler(CallbackQueryHandler(manager.guard(manager.on_autocreate_toggle), pattern=r"^autocreatetoggle$"))
     app.add_handler(CallbackQueryHandler(manager.guard(manager.on_job_settings), pattern=r"^jobtoggle:(root|folders|files)$"))
     app.add_handler(CallbackQueryHandler(manager.guard(manager.on_job_name_mode), pattern=r"^jobname:toggle$"))
+    app.add_handler(CallbackQueryHandler(manager.guard(manager.on_credential_button), pattern=r"^cred:(?:p:\d{1,6}|[vrd]:[0-9a-f]{32})$"))
     app.add_handler(CallbackQueryHandler(
         manager.guard(manager.on_button),
         pattern=r"^(?:(?:accs|auto|fo|wp)$|(?:ua|rx|rc|o|s|i|sh|d|dx|m|mv|mc|r|n):)",

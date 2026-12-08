@@ -11,7 +11,7 @@ def now_iso():
 
 
 class Store:
-    """MongoDB persistence for per-user settings, jobs and logs. Passwords are never stored; MEGA sessions are Fernet-encrypted."""
+    """MongoDB persistence; MEGA sessions and Manager credentials are encrypted."""
 
     def __init__(self, db, secret):
         self.db = db
@@ -19,6 +19,7 @@ class Store:
 
     async def ensure_indexes(self):
         await self.db.bot_users.create_index("tg_id", unique=True)
+        await self.db.manager_credentials.create_index("email_hash", name="email_hash", unique=True)
         await self.db.mega_accounts.create_index("email", name="email", unique=True)
         await self.db.mega_accounts.create_index("id", name="id", unique=True)
         await self.db.mega_accounts.create_index("created_at", name="created_at")
