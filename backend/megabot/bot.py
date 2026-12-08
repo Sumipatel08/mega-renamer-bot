@@ -14,6 +14,7 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 
 from .client import MegaClient, MegaError
 from .manager import MANAGER_COMMANDS, attach_manager
+from .updater import UpdateCoordinator
 
 log = logging.getLogger("megabot")
 ON, OFF = "✅ Enabled", "🚫 Disabled"
@@ -22,29 +23,54 @@ NOTIFY_EVERY = 600
 LOGIN_COOLDOWN = 120
 LINE = "━━━━━━━━━━━━━━━━━━"
 
-HELP = f"""⚡ <b>MEGA RENAMER</b> ⚡
-<i>Fast bulk renamer for your MEGA cloud</i>
+HELP = f"""☁️ <b>MEGA RENAMER</b>
+<i>Aapka cloud control center</i>
 {LINE}
-<b>1.</b> /login <code>email password</code> (only once)
+🚀 <b>Shuru kaise karein</b>
+<b>1.</b> /login <code>email password [2fa]</code> (private chat)
 <b>2.</b> /prefix <code>@YourChannel [TG]</code>
 <b>3.</b> /rename
-{LINE}
-⚙️ /settings — settings panel
-📂 /folder — rename folders on/off
-🔁 /swap — keep old name after the prefix on/off
-🆔 /id — show your Telegram ID
 
-<code>Movie.Hindi.720p.mkv</code> ➜ <code>@YourChannel [TG].mkv</code>
-🚪 /logout — close your MEGA session
-🔒 Your password is never stored. Only an encrypted session is kept, so MEGA sees one login instead of a new one for every rename."""
+⚙️ /settings  ·  📂 /folder  ·  🔁 /swap
+🆔 /id  ·  🚪 /logout
+
+🔒 MEGA session encrypted save hota hai; password store nahi hota.
+👇 Neeche buttons se guide ya settings kholein."""
 
 OWNER_HELP = f"""
 {LINE}
-👑 <b>Owner panel</b>
-/auth <code>user_id</code> — allow a user
-/unauth <code>user_id</code> — remove a user
-/users — list allowed users
-/stats — bot statistics"""
+👑 <b>Owner controls</b>
+/manager — accounts aur files manage karein
+/auth <code>user_id</code> · /unauth <code>user_id</code>
+/users · /stats
+/update · /updatestatus — host updater setup required"""
+
+GUIDE = f"""📘 <b>Quick guide</b>
+{LINE}
+🔐 <b>Login:</b> /login <code>email password [2fa]</code>
+🏷 <b>Prefix:</b> /prefix <code>@YourChannel [TG]</code>
+⚡ <b>Rename:</b> /rename
+
+Default mode mein purana filename replace hota hai aur extension rehta hai:
+<code>Movie.mkv</code> → <code>@YourChannel [TG].mkv</code>
+
+🔁 /swap se purana naam prefix ke baad rakhein.
+📂 /folder se folder rename ON/OFF karein.
+⚙️ /settings mein dono options dekhein.
+🚪 /logout saved session hata deta hai."""
+
+
+def home_keyboard(owner_private):
+    rows = [[InlineKeyboardButton("📘 Quick guide", callback_data="home:guide"),
+             InlineKeyboardButton("⚙️ Settings", callback_data="home:settings")]]
+    if owner_private:
+        rows.extend([
+            [InlineKeyboardButton("👥 Accounts", callback_data="accs"),
+             InlineKeyboardButton("📂 Folders", callback_data="fo")],
+            [InlineKeyboardButton("🗂 Folder job settings", callback_data="jobsettings")],
+        ])
+    return InlineKeyboardMarkup(rows)
+
 
 
 def new_name(name, prefix, keep_old, is_file=True):
@@ -74,10 +100,11 @@ def summary(user):
 
 
 def settings_keyboard(user):
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton(f"📂 Folders: {'ON' if user.get('folders') else 'OFF'}", callback_data="toggle:folders"),
-        InlineKeyboardButton(f"🔁 Swap: {'ON' if user.get('swap') else 'OFF'}", callback_data="toggle:swap"),
-    ]])
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"📂 Folders: {'ON' if user.get('folders') else 'OFF'}", callback_data="toggle:folders"),
+         InlineKeyboardButton(f"🔁 Swap: {'ON' if user.get('swap') else 'OFF'}", callback_data="toggle:swap")],
+        [InlineKeyboardButton("🏠 Main menu", callback_data="home:overview")],
+    ])
 
 
 def account_operation(fn):
@@ -94,6 +121,8 @@ def account_operation(fn):
         if lock.locked():
             return await self.send(update, busy)
         async with lock:
+            if self.updater.maintenance:
+                return await self.send(update, "⏳ Update chal raha hai. Thodi der baad try karein.")
             u = await self.user(update)
             emails = {u.get("email", "").strip().lower()}
             if fn.__name__ != "logout" and len(ctx.args) >= 2:
@@ -118,6 +147,8 @@ class MegaRenamerBot:
         self.busy_accounts = set()
         self.notified = {}
         self.fail_until = {}
+        self.manager = None
+        self.updater = UpdateCoordinator(self)
 
     async def send(self, update, text, **kw):
         return await update.effective_chat.send_message(text, parse_mode=ParseMode.HTML, disable_web_page_preview=True, **kw)
@@ -158,8 +189,39 @@ class MegaRenamerBot:
             await fn(update, ctx)
         return wrapped
 
+    def home_text(self, update):
+        return HELP + (OWNER_HELP if self.is_owner(update) else "")
+
+    def home_buttons(self, update):
+        chat = update.effective_chat
+        return home_keyboard(bool(chat and chat.type == "private" and self.is_owner(update)))
+
     async def start(self, update: Update, ctx):
-        await self.send(update, HELP + (OWNER_HELP + "\n/manager — manage accounts, folders and MEGA links" if self.is_owner(update) else ""))
+        await self.send(update, self.home_text(update), reply_markup=self.home_buttons(update))
+
+    async def on_home(self, update: Update, ctx):
+        query = update.callback_query
+        action = query.data.split(":", 1)[1]
+        if action == "settings":
+            chat = update.effective_chat
+            if not chat or chat.type != "private":
+                await query.answer("Settings private chat mein kholein.", show_alert=True)
+                return
+            user = await self.user(update)
+            if not (self.is_owner(update) or user.get("authorized")):
+                await query.answer("⛔ Not authorized", show_alert=True)
+                return
+            await query.answer()
+            await query.edit_message_text(f"⚙️ <b>Settings</b>\n{LINE}\n{summary(user)}",
+                                          parse_mode=ParseMode.HTML, reply_markup=settings_keyboard(user))
+            return
+        await query.answer()
+        if action == "guide":
+            keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Main menu", callback_data="home:overview")]])
+            await query.edit_message_text(GUIDE, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        elif action == "overview":
+            await query.edit_message_text(self.home_text(update), parse_mode=ParseMode.HTML,
+                                          reply_markup=self.home_buttons(update))
 
     async def my_id(self, update: Update, ctx):
         await self.send(update, f"🆔 Your ID: <code>{update.effective_user.id}</code>")
@@ -420,6 +482,7 @@ COMMANDS = [
 ]
 OWNER_COMMANDS = COMMANDS + list(MANAGER_COMMANDS.items()) + [
     ("auth", "Authorize a user"), ("unauth", "Remove a user"), ("users", "List users"), ("stats", "Bot stats"),
+    ("update", "Update the deployment"), ("updatestatus", "Check the update"),
 ]
 
 
@@ -431,19 +494,22 @@ def build_application(token, store, owner_id):
         "login": bot.login, "logout": bot.logout, "prefix": bot.prefix, "rename": bot.rename, "settings": bot.settings,
         "folder": bot.toggle("folders", "📂 Folder Rename"), "swap": bot.toggle("swap", "🔁 Swap Mode"),
     }
-    owner_cmds = {"auth": bot.auth, "unauth": bot.unauth, "users": bot.users, "stats": bot.stats}
+    owner_cmds = {"auth": bot.auth, "unauth": bot.unauth, "users": bot.users, "stats": bot.stats,
+                  "update": bot.updater.request, "updatestatus": bot.updater.status}
     for name, fn in open_cmds.items():
         app.add_handler(CommandHandler(name, fn))
     for name, fn in user_cmds.items():
         app.add_handler(CommandHandler(name, bot.guard(fn)))
     for name, fn in owner_cmds.items():
         app.add_handler(CommandHandler(name, bot.guard(fn, owner_only=True)))
+    app.add_handler(CallbackQueryHandler(bot.on_home, pattern=r"^home:(overview|guide|settings)$"))
     app.add_handler(CallbackQueryHandler(bot.on_toggle, pattern=r"^toggle:(folders|swap)$"))
     app.add_handler(CallbackQueryHandler(bot.on_auth_button, pattern=r"^auth:\d+$"))
     attach_manager(app, bot)
     app.add_error_handler(bot.on_error)
 
     async def post_init(application):
+        await bot.updater.resume(application)
         await application.bot.set_my_commands([BotCommand(c, d) for c, d in COMMANDS])
         try:
             await application.bot.set_my_commands([BotCommand(c, d) for c, d in OWNER_COMMANDS], scope=BotCommandScopeChat(owner_id))
@@ -451,6 +517,7 @@ def build_application(token, store, owner_id):
             log.warning("owner command menu not set (owner must /start the bot first): %s", e)
     app.post_init = post_init
     async def post_shutdown(application):
+        await bot.updater.stop()
         await bot.http.aclose()
 
     app.post_shutdown = post_shutdown

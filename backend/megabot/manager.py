@@ -176,6 +176,12 @@ class Manager:
                 if queued:
                     await chat.send_message("Folder link queued; it will be processed after the current job.")
                 async with self.lock:
+                    if self.renamer.updater.maintenance:
+                        if update.callback_query:
+                            await update.callback_query.answer("Update chal raha hai.", show_alert=True)
+                        else:
+                            await chat.send_message("⏳ Update chal raha hai. Thodi der baad try karein.")
+                        return
                     if queued and (not (await self.get_state()).get("auto_create", False) or self.folder_job):
                         await chat.send_message("Queued folder was not processed because automatic mode stopped or another job started.")
                         return
@@ -1080,6 +1086,7 @@ MANAGER_COMMANDS = {
 
 def attach_manager(app, renamer):
     manager = Manager(renamer)
+    renamer.manager = manager
     for name in MANAGER_COMMANDS:
         handler = manager.cmd_start if name == "manager" else getattr(manager, f"cmd_{name}")
         app.add_handler(CommandHandler(name, manager.guard(handler), filters=filters.UpdateType.MESSAGE))

@@ -1,30 +1,11 @@
-import { FileCheck, FolderSync, Users, Zap } from "lucide-react";
-
-const fmt = (n) => (n ?? 0).toLocaleString();
-
+import { ArrowUpRight, FileCheck2, FolderSync, UsersRound, Zap } from "lucide-react";
+const fmt = (value) => value == null ? "—" : Number(value).toLocaleString();
 export default function StatsGrid({ stats }) {
   const cards = [
-    { id: "active-users", title: "Authorized users", value: fmt(stats?.authorized), sub: `${fmt(stats?.users)} seen total`, Icon: Users, accent: "#06B6D4" },
-    { id: "total-renamed", title: "Files renamed", value: fmt(stats?.renamed), sub: `${fmt(stats?.failed)} failed`, Icon: FileCheck, accent: "#E11D48" },
-    { id: "total-jobs", title: "Rename jobs", value: fmt(stats?.jobs), sub: "all time", Icon: FolderSync, accent: "#F59E0B" },
-    { id: "avg-speed", title: "Avg speed", value: `${stats?.avg_speed ?? 0}`, unit: "files/s", sub: `peak ${stats?.max_speed ?? 0} f/s`, Icon: Zap, accent: "#10B981" },
+    { id: "total-renamed", label: "Files renamed", value: fmt(stats?.renamed), note: stats ? `${fmt(stats.failed)} failed` : "Data ka intezaar", Icon: FileCheck2, tone: "rose" },
+    { id: "total-jobs", label: "Rename jobs", value: fmt(stats?.jobs), note: "Ab tak ke jobs", Icon: FolderSync, tone: "violet" },
+    { id: "active-users", label: "Authorized users", value: fmt(stats?.authorized), note: stats ? `${fmt(stats.users)} total users` : "Data ka intezaar", Icon: UsersRound, tone: "blue" },
+    { id: "avg-speed", label: "Average speed", value: fmt(stats?.avg_speed), unit: "files/s", note: stats ? `Peak ${fmt(stats.max_speed)} files/s` : "Data ka intezaar", Icon: Zap, tone: "amber" },
   ];
-  return (
-    <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-      {cards.map(({ id, title, value, unit, sub, Icon, accent }, i) => (
-        <div key={id} className="panel rise p-5 relative overflow-hidden" style={{ animationDelay: `${i * 70}ms` }} data-testid={`stat-card-${id}`}>
-          <div className="absolute -right-6 -top-6 h-24 w-24 rounded-full opacity-10" style={{ background: accent }} />
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">{title}</span>
-            <Icon size={16} style={{ color: accent }} />
-          </div>
-          <div className="mt-4 flex items-baseline gap-2">
-            <span className="text-3xl font-black tracking-tight mono" data-testid={`stat-value-${id}`}>{value}</span>
-            {unit && <span className="text-xs text-slate-500">{unit}</span>}
-          </div>
-          <p className="mt-1 text-xs text-slate-500">{sub}</p>
-        </div>
-      ))}
-    </section>
-  );
+  return <section className="stats-grid" aria-label="Performance statistics">{cards.map(({ id, label, value, unit, note, Icon, tone }) => <div className="stat-card" key={id} data-testid={`stat-card-${id}`}><div className="stat-top"><span className={`stat-icon ${tone}`}><Icon size={18} /></span><ArrowUpRight size={15} className="stat-arrow" /></div><div className="stat-value" data-testid={`stat-value-${id}`}>{value} {unit && <small>{unit}</small>}</div><div className="stat-label">{label}</div><div className="stat-note">{note}</div></div>)}</section>;
 }

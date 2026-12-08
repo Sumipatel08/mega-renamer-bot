@@ -135,14 +135,31 @@ docker-compose.yml
 
 Use one token from [BotFather](https://t.me/BotFather). Find your own Telegram user ID and set it as `OWNER_ID`. Generate a fresh Fernet key for a new database, or keep your current key if reusing the Renamer database.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:676bbd2554df3a3f67dc293a625e1ef7e642629c0489e8e4d373754b01049062 -->
+
 ```bash
-cp backend/env.example backend/.env
-# Edit backend/.env to set TELEGRAM_BOT_TOKEN, OWNER_ID and SESSION_SECRET
+# Only create this file for a new installation; keep your existing file on upgrades.
+[ -f backend/.env ] || cp backend/env.example backend/.env
+# Set TELEGRAM_BOT_TOKEN, OWNER_ID, DB_NAME and SESSION_SECRET in backend/.env.
 docker compose up -d --build
 docker compose logs -f bot
 ```
 
+Compose starts MongoDB, the Telegram bot and dashboard API in one process, and the frontend. Open `http://127.0.0.1:8080` on the server, or use an SSH tunnel such as `ssh -L 8080:127.0.0.1:8080 user@server` and open that address locally. The dashboard and API have no authentication, so the default binding is loopback only. To change the binding or port, set `DASHBOARD_HOST` and `DASHBOARD_PORT` in the shell or a project-root `.env` file used by Compose; expose the dashboard only behind access controls. These are Compose settings, separate from `backend/.env`.
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:58b17b6d7742aab45679c72ff4ead00690972636c1206769006ef5275e18e343 -->
+
+Compose reads `backend/.env` by default; set `BACKEND_ENV_FILE` in the shell or project-root `.env` to use another file. Compose uses its internal MongoDB service regardless of `MONGO_URL` in that file.
+
+<!-- /coderabbit-ai-generated:v1 --> Keep the existing Compose project name, Mongo volume, `DB_NAME` and `SESSION_SECRET` when upgrading. Compose enables one bot poller in the API process, keeps the shared lock mount, and restarts the service if bot startup fails. Stop any old bot process using the same token before starting Compose.
+
 For a standalone installation with a running MongoDB instance:
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ```bash
 cd backend
@@ -157,9 +174,53 @@ Stop the old bot processes before starting the combined bot with an existing tok
 
 <!-- /coderabbit-ai-generated:v1 -->
 
-## Web dashboard (optional)
-`backend/server.py` runs the bot inside the API process and serves `/api/status`, `/api/stats`, `/api/jobs` and `/api/logs`. The React app in `frontend/` shows that data.
-Run **only one** poller per bot token. If you run `python -m megabot` somewhere else, set `RUN_BOT=false` for the dashboard.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:27cd6cb99041a585b4cb1d64590aa79d4ebf79092a6f7d268682a17ee66a39aa -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:0f8f9cde969313fbcc650147afcfea5889b450a7ed47da787e9fae2c1a7aa4a4 -->
+
+## Telegram updates
+
+The owner can update this checkout from the bot with `/update` and check progress with `/updatestatus` in their private chat. The host updater uses the current branch's `origin` tracking branch and only applies a fast-forward update. It refuses local tracked or untracked changes, a detached HEAD, an unavailable upstream, or diverged history. Configure non-interactive Git access on the server for private repositories.
+
+One-time setup on a Linux server with a user-level systemd service:
+
+1. Deploy this version first and set `MEGABOT_UPDATER_ENABLED=true` in `backend/.env`. Put Compose interpolation settings such as `BACKEND_ENV_FILE`, `DASHBOARD_HOST`, and `DASHBOARD_PORT` in the project-root `.env` when using them, so the service sees the same settings.
+2. Run `docker compose up -d --build` from this checkout, then run `python3 scripts/install_updater.py` as the checkout owner. That user needs access to Docker Compose, the checkout, and Git credentials. Enable lingering for that user if the user service must run without a login session (for example, `sudo loginctl enable-linger USERNAME`).
+3. Send `/update` to the bot in the owner's private chat. The bot reports when the host worker finishes. Check `/updatestatus` and the user service logs if it does not report back.
+
+The updater uses the existing Compose project and Mongo volume. It does not mount the Docker socket into the bot. <!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:f730fd6dc6bd0de54052082dc38172047a5de5c60a8b26c3aa372456b4e0735e -->
+
+Updates are refused while a MEGA operation, queued folder, signup, or folder job is active; new operations are temporarily rejected while an update is in progress.
+
+<!-- /coderabbit-ai-generated:v1 --> A restart loses in-memory state, so finish or cancel pending work first. <!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:427faa23caa00669c9c0097a6971103026560ed24558371f5fe792d008411a5b -->
+
+If a build or restart fails, the checkout may already contain the new commit and the deployment may be partial. <!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:0e462444671d267996df5ea710df020e0ed9052aedd4ceab566b7cf40a7bf5c1 -->
+
+Operations remain paused until repair is acknowledged. Inspect `docker compose ps` and logs, repair the deployment, then run `python3 scripts/mega_updater.py --ack-repair` on the server before requesting another update.
+
+<!-- /coderabbit-ai-generated:v1 --> The updater never resets local files or automatically retries an uncertain deployment.
+
+<!-- /coderabbit-ai-generated:v1 --> The host service has the checkout owner's Docker and Git permissions.
+
+## Web dashboard
+
+The Compose frontend
+
+<!-- /coderabbit-ai-generated:v1 --> serves the React app and proxies `/api/` to the internal FastAPI service. The API runs the bot and provides `/api/status`, `/api/stats`, `/api/jobs` and `/api/logs`. MongoDB and the API have no host ports; the frontend is the only published service.
+
+For a separate, non-Compose dashboard process, set `RUN_BOT=false` if `python -m megabot` is already running elsewhere. Run only one poller per token.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Deploy guide
 1. Create a bot with [@BotFather](https://t.me/BotFather) using `/newbot` and copy the token.

@@ -4,15 +4,34 @@ services:
     restart: unless-stopped
     volumes:
       - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
   bot:
-    build: ./backend
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.dashboard
     restart: unless-stopped
     volumes:
       - /tmp/megabot-poller:/tmp/megabot-poller
-    env_file: ./backend/.env
+    env_file: ${BACKEND_ENV_FILE:-./backend/.env}
     environment:
       MONGO_URL: mongodb://mongo:27017
+      RUN_BOT: "true"
+      BOT_STARTUP_REQUIRED: "true"
+      CORS_ORIGINS: ""
     depends_on:
-      - mongo
+      mongo:
+        condition: service_healthy
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    ports:
+      - "${DASHBOARD_HOST:-127.0.0.1}:${DASHBOARD_PORT:-8080}:80"
+    depends_on:
+      - bot
 volumes:
   mongo_data:
