@@ -124,7 +124,7 @@ class TestAccess:
             assert (await store.get_user(123))["authorized"] is True
             upd, ctx, sent, _ = mk_update(123, "/prefix @FreeDish1 [TG]")
             await b.guard(b.prefix)(upd, ctx)
-            assert sent[0].text == "✅ Prefix updated to: @FreeDish1 [TG]"
+            assert sent[0].text.startswith("✅ <b>Prefix updated to: @FreeDish1 [TG]</b>")
             assert (await store.get_user(123))["prefix"] == P
             upd, ctx, sent, _ = mk_update(123, "/settings")
             await b.guard(b.settings)(upd, ctx)
@@ -320,7 +320,7 @@ class TestLoginSession:
             assert len(fake_mega.instances) == 1
             c = fake_mega.instances[0]
             assert (c.sid, c.master_key, c.user_handle) == ("SID123", [1, 2, 3, 4], "UH1")
-            assert sent[0].edits[-1].startswith("✅ Renamed 2 items")
+            assert sent[0].edits[-1].startswith("✅ <b>Renamed 2 items</b>")
             assert {n.h: nn for n, nn in fake_mega.renamed} == {"f1": "@FreeDish1 [TG].mkv", "f2": "@FreeDish1 [TG].mp4"}
         run(body)
 

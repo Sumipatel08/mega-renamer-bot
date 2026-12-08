@@ -14,17 +14,17 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 
 from .client import MegaClient, MegaError
 from .manager import MANAGER_COMMANDS, attach_manager
+from .names import EXT, new_name  # noqa: F401
 from .updater import UpdateCoordinator
 
 log = logging.getLogger("megabot")
 ON, OFF = "✅ Enabled", "🚫 Disabled"
-EXT = re.compile(r"\.(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{1,5}$")
 NOTIFY_EVERY = 600
 LOGIN_COOLDOWN = 120
 LINE = "━━━━━━━━━━━━━━━━━━"
 
 HELP = f"""☁️ <b>MEGA RENAMER</b>
-<i>Aapka cloud control center</i>
+<blockquote>❝ <b>Aapka cloud control center, aapka style.</b> ❞</blockquote>
 {LINE}
 🚀 <b>Shuru kaise karein</b>
 <b>1.</b> /login <code>email password [2fa]</code> (private chat)
@@ -73,19 +73,6 @@ def home_keyboard(owner_private):
 
 
 
-def new_name(name, prefix, keep_old, is_file=True):
-    """Default: replace the whole name with the prefix (keeping the extension). Swap mode keeps the old name after the prefix."""
-    m = EXT.search(name) if is_file else None
-    ext = m.group(0) if m and m.start() > 0 else ""
-    if keep_old:
-        if name.startswith(prefix):
-            return None
-        sep = "" if prefix[-1] in " ._-" else " "
-        return f"{prefix}{sep}{name}"
-    result = f"{prefix}{ext}"
-    return None if result == name else result
-
-
 def bar(done, total, width=12):
     filled = round(width * done / total) if total else width
     return "▰" * filled + "▱" * (width - filled)
@@ -93,16 +80,17 @@ def bar(done, total, width=12):
 
 def summary(user):
     return (
-        f"🔤 Prefix: {html.escape(user.get('prefix') or 'Not set')}\n"
-        f"📂 Folder Rename: {ON if user.get('folders') else OFF}\n"
-        f"🔁 Swap Mode: {ON if user.get('swap') else OFF}"
+        f"🔤 <b>Prefix:</b> <code>{html.escape(user.get('prefix') or 'Not set')}</code>\n"
+        f"📂 <b>Folder Rename: {ON if user.get('folders') else OFF}</b>\n"
+        f"🔁 <b>Swap Mode: {ON if user.get('swap') else OFF}</b>\n"
+        f"📝 <b>Naam:</b> {'Prefix + purana naam' if user.get('swap') else 'Sirf prefix'}"
     )
 
 
 def settings_keyboard(user):
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(f"📂 Folders: {'ON' if user.get('folders') else 'OFF'}", callback_data="toggle:folders"),
-         InlineKeyboardButton(f"🔁 Swap: {'ON' if user.get('swap') else 'OFF'}", callback_data="toggle:swap")],
+         InlineKeyboardButton(f"📝 Naam: {'Prefix + purana' if user.get('swap') else 'Sirf prefix'}", callback_data="toggle:swap")],
         [InlineKeyboardButton("🏠 Main menu", callback_data="home:overview")],
     ])
 
@@ -212,7 +200,7 @@ class MegaRenamerBot:
                 await query.answer("⛔ Not authorized", show_alert=True)
                 return
             await query.answer()
-            await query.edit_message_text(f"⚙️ <b>Settings</b>\n{LINE}\n{summary(user)}",
+            await query.edit_message_text(f"⚙️ <b>Rename settings</b>\n{LINE}\n{summary(user)}\n\n<blockquote>❝ /rename ka naam mode button se badlein. ❞</blockquote>\nOwner: imported folders ke liye /jobsettings.",
                                           parse_mode=ParseMode.HTML, reply_markup=settings_keyboard(user))
             return
         await query.answer()
@@ -236,7 +224,8 @@ class MegaRenamerBot:
             await self.send(update, "❌ The prefix can't contain <code>/</code> or be longer than 200 characters.")
             return
         await self.store.update_user(update.effective_user.id, prefix=value)
-        await self.send(update, f"✅ Prefix updated to: {html.escape(value)}")
+        await self.send(update, f"✅ <b>Prefix updated to: {html.escape(value)}</b>\n"
+                                "<blockquote>❝ Aapka naam, aapki pehchaan. ❞</blockquote>")
 
     def toggle(self, field, label):
         async def handler(update: Update, ctx):
@@ -247,7 +236,7 @@ class MegaRenamerBot:
 
     async def settings(self, update: Update, ctx):
         u = await self.user(update)
-        await self.send(update, f"⚙️ <b>Settings</b>\n{LINE}\n{summary(u)}", reply_markup=settings_keyboard(u))
+        await self.send(update, f"⚙️ <b>Settings</b>\n{LINE}\n{summary(u)}\n\n<blockquote>❝ /rename ka naam mode button se badlein. ❞</blockquote>\nOwner: imported folders ke liye /jobsettings.", reply_markup=settings_keyboard(u))
 
     async def on_toggle(self, update: Update, ctx):
         q = update.callback_query
@@ -259,7 +248,7 @@ class MegaRenamerBot:
         await self.store.update_user(update.effective_user.id, **{field: not u.get(field)})
         u = await self.user(update)
         await q.answer("Updated")
-        await q.edit_message_text(f"⚙️ <b>Settings</b>\n{LINE}\n{summary(u)}", parse_mode=ParseMode.HTML, reply_markup=settings_keyboard(u))
+        await q.edit_message_text(f"⚙️ <b>Settings</b>\n{LINE}\n{summary(u)}\n\n<blockquote>❝ /rename ka naam mode button se badlein. ❞</blockquote>\nOwner: imported folders ke liye /jobsettings.", parse_mode=ParseMode.HTML, reply_markup=settings_keyboard(u))
 
     @account_operation
     async def rename(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE, u):
@@ -320,7 +309,7 @@ class MegaRenamerBot:
             "speed": round(len(ok) / dt, 1), "status": "done" if not failed else ("partial" if ok else "failed"),
         })
         await self.store.log("INFO" if not failed else "WARN", f"tg:{tg.id} renamed {len(ok)}/{len(items)} items in {dt:.2f}s")
-        head = f"✅ Renamed {len(ok)} items" + (f" · ❗{failed} failed" if failed else "") if items else "✅ Nothing to rename — everything already matches."
+        head = f"✅ <b>Renamed {len(ok)} items</b>" + (f" · ❗{failed} failed" if failed else "") if items else "✅ <b>Nothing to rename — everything already matches.</b>"
         await self.safe_edit(status, f"{head}\n\n{summary(u)}\n⏱️ {dt:.2f}s")
 
     async def mega_login(self, tg_id, args):

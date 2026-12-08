@@ -35,7 +35,13 @@ One Telegram bot for bulk renaming and for managing multiple MEGA accounts. Auth
 <!-- coderabbit-ai-generated-section:v1:fab7eb891a01122ba32791e47523f1216747f951bb12cb935da5dc997aedd03a -->
 
 - Use `/jobsettings` to switch renaming of the main folder, subfolders and files on or off independently. Settings are saved and apply to the next new folder job; an already started job keeps its original choices. All three start ON. With all OFF, the folder is copied and shared without renaming, and a prefix is not required.
-- `/newjob all`, `/newjob files` and `/newjob root` remain available as one-job overrides. They do not change saved switches. Prefixing preserves each original name. Existing `/rename` and `/saveprefix` behavior is unchanged.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:1a4e5f7874f31ab3ff2cf60e22922b96c0cc11c79043ed32822dd7144a166901 -->
+
+- `/newjob all`, `/newjob files` and `/newjob root` remain available as one-job overrides. They do not change saved switches. `/jobsettings` also lets the owner choose **Prefix + purana naam** or **Sirf prefix** for new folder jobs and the root folder renamed by `/saveprefix`. Existing and new installations default to preserving the original name. A new job snapshots its choice; changing the setting affects later jobs. In prefix-only mode, file extensions are kept and files with the same extension may receive the same name. `/rename` and `/renameactive` continue to use `/swap` independently.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 - Signup credentials are held only in bot memory for up to 30 minutes and cleared after verification or `/cancelnewaccount`; they are not saved to MongoDB. The pending folder job expires after one hour and is lost if the bot restarts. If the account is verified but needs reconnecting before the job expires, use `/addaccount`; `/resumejob` retries the key setup when explicitly requested.

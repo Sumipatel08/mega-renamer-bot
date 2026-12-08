@@ -599,8 +599,9 @@ def test_job_settings_are_owner_only_persistent_and_snapshotted():
             req, ctx = update()
             await manager.guard(manager.cmd_jobsettings)(req, ctx)
             keyboard = req.effective_chat.send_message.call_args.kwargs["reply_markup"]
-            assert len(keyboard.inline_keyboard) == 3
-            assert all("ON" in row[0].text for row in keyboard.inline_keyboard)
+            assert len(keyboard.inline_keyboard) == 4
+            assert all("ON" in row[0].text for row in keyboard.inline_keyboard[:3])
+            assert keyboard.inline_keyboard[3][0].callback_data == "jobname:toggle"
 
             denied, ctx = update(owner=OWNER + 1)
             denied.callback_query = SimpleNamespace(

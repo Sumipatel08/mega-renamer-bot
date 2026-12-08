@@ -1,5 +1,6 @@
 """Owner's account and file manager, adapted from Sumipatel08/Mega_handler."""
 import asyncio
+import html
 import random
 import secrets
 import time
@@ -14,6 +15,7 @@ from telegram.helpers import escape_markdown
 from . import manager_service as ms
 from . import temporary_mail
 from .client import MegaClient, MegaError
+from .names import new_name
 
 
 def em(text):
@@ -97,9 +99,21 @@ def job_scope_flags(scope):
     return dict(scope)
 
 
-def job_settings_keyboard(settings):
-    return K([[B(f"{label}: {'✅ ON' if settings[key] else '🚫 OFF'}", callback_data=f"jobtoggle:{key}")]
-              for key, label in JOB_RENAME_LABELS.items()])
+JOB_SETTINGS_TEXT = (
+    "⚙️ <b>Folder &amp; import settings</b>\n"
+    "<blockquote>❝ Naam ka style aapke control mein. ❞</blockquote>\n"
+    "<b>New folder jobs:</b> main folder, subfolders aur files select karein. "
+    "Naam mode new jobs aur /saveprefix se saved folder par lagega. "
+    "New job shuru hone ke baad uski settings nahi badalti.\n\n"
+    "Sirf prefix mode mein same extension wali files ke naam same ho sakte hain."
+)
+
+
+def job_settings_keyboard(settings, keep_old=True):
+    rows = [[B(f"{label}: {'✅ ON' if settings[key] else '🚫 OFF'}", callback_data=f"jobtoggle:{key}")]
+            for key, label in JOB_RENAME_LABELS.items()]
+    rows.append([B(f"📝 Naam: {'Prefix + purana' if keep_old else 'Sirf prefix'}", callback_data="jobname:toggle")])
+    return K(rows)
 
 
 class MissingSession(Exception):
@@ -325,7 +339,8 @@ class Manager:
         await self.set_state(active_account_id=account["id"])
         job = self.folder_job
         self.clear_folder_job()
-        await self.save_link(update, job["url"], account=account, job_prefix=job["prefix"], job_scope=job["scope"])
+        options = {} if job.get("keep_old", True) else {"job_keep_old": False}
+        await self.save_link(update, job["url"], account=account, job_prefix=job["prefix"], job_scope=job["scope"], **options)
 
     async def save_account(self, email, client):
         count = await self.db.mega_accounts.count_documents({})
@@ -419,10 +434,14 @@ class Manager:
             saved = {}
         return {key: saved.get(key) if type(saved.get(key)) is bool else True for key in JOB_RENAME_LABELS}
 
+    async def keep_original_names(self):
+        value = (await self.get_state()).get("job_keep_original")
+        return value if type(value) is bool else True
+
     async def cmd_jobsettings(self, update, ctx):
         await update.effective_chat.send_message(
-            "New folder job: rename options. Tap to switch ON/OFF. Changes apply to the next job.",
-            reply_markup=job_settings_keyboard(await self.job_settings()),
+            JOB_SETTINGS_TEXT, parse_mode="HTML",
+            reply_markup=job_settings_keyboard(await self.job_settings(), await self.keep_original_names()),
         )
 
     async def on_job_settings(self, update, ctx):
@@ -437,8 +456,18 @@ class Manager:
         )
         await query.answer("Updated")
         await query.edit_message_text(
-            "New folder job: rename options. Tap to switch ON/OFF. Changes apply to the next job.",
-            reply_markup=job_settings_keyboard(await self.job_settings()),
+            JOB_SETTINGS_TEXT, parse_mode="HTML",
+            reply_markup=job_settings_keyboard(await self.job_settings(), await self.keep_original_names()),
+        )
+
+    async def on_job_name_mode(self, update, ctx):
+        query = update.callback_query
+        keep_old = not await self.keep_original_names()
+        await self.set_state(job_keep_original=keep_old)
+        await query.answer("Prefix + purana naam" if keep_old else "Sirf prefix")
+        await query.edit_message_text(
+            JOB_SETTINGS_TEXT, parse_mode="HTML",
+            reply_markup=job_settings_keyboard(await self.job_settings(), keep_old),
         )
 
     async def cmd_autocreate(self, update, ctx):
@@ -484,7 +513,7 @@ class Manager:
             return
         raise asyncio.CancelledError
 
-    async def auto_folder(self, update, url, prefix, scope):
+    async def auto_folder(self, update, url, prefix, scope, *, keep_old=True):
         self.auto_cancel = asyncio.Event()
         status = None
         email = None
@@ -524,8 +553,9 @@ class Manager:
             await self.set_state(active_account_id=account["id"])
             await status.edit_text("Account connected. Folder copy aur rename ho raha hai…")
             await self._auto_wait(0)
+            options = {} if keep_old else {"job_keep_old": False}
             completed = bool(await self.save_link(
-                update, url, account=account, job_prefix=prefix, job_scope=scope, cancelled=self.auto_cancel,
+                update, url, account=account, job_prefix=prefix, job_scope=scope, cancelled=self.auto_cancel, **options,
             ))
             if not completed:
                 await self.set_state(auto_create=False)
@@ -571,15 +601,18 @@ class Manager:
         if any(scope.values()) and not prefix:
             await update.effective_chat.send_message("Set a prefix first with /prefix, then send /newjob.")
             return
+        keep_old = await self.keep_original_names()
         self.clear_folder_job()
         self.folder_job = {"prefix": prefix, "scope": scope}
+        if not keep_old:
+            self.folder_job["keep_old"] = False
         self.folder_job_timer = asyncio.get_running_loop().call_later(3600, self.clear_folder_job)
         await update.effective_chat.send_message(
             "Send one MEGA folder link. Then create an account with /newaccount email password "
             "and verify your email. The pending job expires after one hour or if the bot restarts. "
             "Options for this job: " + ", ".join(
                 f"{label}: {'ON' if scope[key] else 'OFF'}" for key, label in JOB_RENAME_LABELS.items()
-            )
+            ) + (". Naam: sirf prefix." if not self.folder_job.get("keep_old", True) else ". Naam: prefix + purana.")
         )
 
     async def cmd_renameactive(self, update, ctx):
@@ -741,26 +774,37 @@ class Manager:
             return name
         return prefix + name if prefix[-1] in " -_|.]):" else f"{prefix} {name}"
 
+    def import_name(self, prefix: str, name: str, is_file: bool, keep_old: bool) -> str:
+        if keep_old:
+            return self.with_prefix(prefix, name)
+        return new_name(name, prefix, False, is_file) or name
+
     async def cmd_saveprefix(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         text = " ".join(ctx.args).strip()
         current = (await self.get_state()).get("prefix")
+        keep_old = await self.keep_original_names()
+        mode = "Prefix + purana naam" if keep_old else "Sirf prefix"
         if not text:
             await update.message.reply_text(
-                "🏷 " + sb("PREFIX") + f"\nAbhi: {current or 'koi nahi'}\n\n"
-                "Lagane ke liye: /saveprefix DD FREE DISH\nHatane ke liye: /saveprefix off\n"
-                "Phir har saved folder link ka naam apne aap 'prefix + purana naam' ho jayega." + CREDIT
+                "🏷 <b>Saved folder prefix</b>\n"
+                f"Abhi: <code>{html.escape(current or 'koi nahi')}</code>\n<b>Naam mode:</b> {mode}\n\n"
+                "Set: /saveprefix DD FREE DISH\nBand: /saveprefix off\n"
+                "Naam mode badalne ke liye /jobsettings kholein.", parse_mode="HTML"
             )
             return
         if text.lower() == "off":
             await self.set_state(prefix=None)
-            await update.message.reply_text("🏷 Prefix hata diya. Ab folders apne asli naam se save honge." + CREDIT)
+            await update.message.reply_text("🏷 <b>Prefix band.</b> Folders apne asli naam se save honge.", parse_mode="HTML")
             return
         if len(text) > 50:
             await update.message.reply_text("Prefix 50 akshar se chhota rakho.")
             return
         await self.set_state(prefix=text)
+        example = self.import_name(text, "abcd", False, keep_old)
         await update.message.reply_text(
-            "🏷 " + sb("PREFIX SET") + f"\n{text}\n\nMisaal: abcd ➥ {self.with_prefix(text, 'abcd')}" + CREDIT
+            f"🏷 <b>Prefix set:</b> <code>{html.escape(text)}</code>\n"
+            f"<b>Naam mode:</b> {mode}\n<blockquote>❝ abcd → {html.escape(example)} ❞</blockquote>\n"
+            "Naam mode badalne ke liye /jobsettings kholein.", parse_mode="HTML"
         )
 
     async def cmd_status(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -791,7 +835,7 @@ class Manager:
                 best, best_free = a, free
         return best
 
-    async def save_link(self, update: Update, url: str, *, account=None, job_prefix=None, job_scope=None, cancelled=None):
+    async def save_link(self, update: Update, url: str, *, account=None, job_prefix=None, job_scope=None, cancelled=None, job_keep_old=True):
         def check_cancelled():
             if cancelled and cancelled.is_set():
                 raise asyncio.CancelledError
@@ -864,7 +908,7 @@ class Manager:
                     flags["root"] if node.h == new_h else flags["files"] if node.is_file else flags["folders"]
                 )]
                 items = [(node, renamed) for node in nodes
-                         if (renamed := self.with_prefix(job_prefix, node.name)) != node.name]
+                         if (renamed := self.import_name(job_prefix, node.name, node.is_file, job_keep_old)) != node.name]
                 if items:
                     if cancelled:
                         ok, failed = await client.rename_many(items, cancel_event=cancelled)
@@ -879,11 +923,11 @@ class Manager:
                 extra += f"\nRenamed: {len(ok)}"
             prefix = (await self.get_state()).get("prefix")
             if not is_job and is_folder and new_h and prefix:
-                new_name = self.with_prefix(prefix, li["name"])
+                renamed = self.import_name(prefix, li["name"], False, await self.keep_original_names())
                 try:
-                    await self.run(acc, ms.rename, new_h, new_name)
-                    extra += f"\n🏷 Naya naam: {new_name} (purana: {li['name']})"
-                    li["name"] = new_name
+                    await self.run(acc, ms.rename, new_h, renamed)
+                    extra += f"\n🏷 Naya naam: {renamed} (purana: {li['name']})"
+                    li["name"] = renamed
                 except Exception as e:
                     await msg.edit_text(f"Link saved, but folder rename failed: {describe(e)}")
                     return False
@@ -904,10 +948,12 @@ class Manager:
                 kb = K([[B("✏️ Naam badlo", callback_data=f"r:{acc['id']}:{new_h}"),
                          B("📂 Kholo" if is_folder else "⚙️ Options", callback_data=f"{'o' if is_folder else 'i'}:{acc['id']}:{new_h}")]])
             await msg.edit_text(
-                "✅ " + sb("SAVE HO GAYA") + "\n\n"
-                f"{'📁' if is_folder else '📄'} {li['name']} ({gb(li['size'])}){extra}\n👤 {acc['label']}\n📂 {acc.get('save_folder_name') or 'Cloud Drive'}{warn}{share}"
-                + CREDIT,
-                disable_web_page_preview=True, reply_markup=kb,
+                "✅ <b>SAVE HO GAYA</b>\n"
+                "<blockquote>❝ Aapki file ready hai. ❞</blockquote>\n"
+                f"{'📁' if is_folder else '📄'} <b>{html.escape(str(li['name']))}</b> ({gb(li['size'])}){html.escape(extra)}"
+                f"\n👤 {html.escape(str(acc['label']))}\n📂 {html.escape(str(acc.get('save_folder_name') or 'Cloud Drive'))}"
+                f"{html.escape(warn)}{html.escape(share)}" + CREDIT,
+                parse_mode="HTML", disable_web_page_preview=True, reply_markup=kb,
             )
             return True
         except ms.FolderSourceError as e:
@@ -942,7 +988,9 @@ class Manager:
                     if any(scope.values()) and not prefix:
                         await update.message.reply_text("Set a prefix with /prefix, or disable all rename options in /jobsettings.")
                         return
-                    if not await self.auto_folder(update, url, prefix, scope):
+                    keep_old = await self.keep_original_names()
+                    options = {} if keep_old else {"keep_old": False}
+                    if not await self.auto_folder(update, url, prefix, scope, **options):
                         break
                 elif not await self.save_link(update, url):
                     break
@@ -1112,6 +1160,7 @@ def attach_manager(app, renamer):
     app.add_handler(CallbackQueryHandler(manager.guard(open_job_settings), pattern=r"^jobsettings$"))
     app.add_handler(CallbackQueryHandler(manager.guard(manager.on_autocreate_toggle), pattern=r"^autocreatetoggle$"))
     app.add_handler(CallbackQueryHandler(manager.guard(manager.on_job_settings), pattern=r"^jobtoggle:(root|folders|files)$"))
+    app.add_handler(CallbackQueryHandler(manager.guard(manager.on_job_name_mode), pattern=r"^jobname:toggle$"))
     app.add_handler(CallbackQueryHandler(
         manager.guard(manager.on_button),
         pattern=r"^(?:(?:accs|auto|fo|wp)$|(?:ua|rx|rc|o|s|i|sh|d|dx|m|mv|mc|r|n):)",
