@@ -4,7 +4,20 @@
 
 # MEGA Unified Bot
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:bdf042eb9e712f860e44c51b551feb8670b738c82fd3f0818af3111455a20396 -->
+
 One Telegram bot for bulk renaming and for managing multiple MEGA accounts. Authorized users retain the Renamer commands and their own saved sessions. The owner can also manage accounts and files from a private chat.
+
+**New: saved Manager account credentials**
+
+- In the owner's private bot chat, send `/credentials` and select an account to view its saved MEGA email and password.
+- To save a password for an existing managed account, use `/savecredentials email password`. The password is not verified by this command. Previously unsaved passwords cannot be recovered.
+- Manager credentials are encrypted using `SESSION_SECRET`. Keep the same secret and MongoDB volume when deploying updates. The normal Renamer `/login` does not save passwords.
+- Deploy this branch to your server before using these commands. Telegram bot chats are not end-to-end encrypted; delete the revealed message after copying it.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated:v1 -->
 
