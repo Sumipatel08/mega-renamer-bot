@@ -33,6 +33,7 @@ HELP = f"""☁️ <b>MEGA RENAMER</b>
 
 ⚙️ /settings  ·  📂 /folder  ·  🔁 /swap
 🆔 /id  ·  🚪 /logout
+🤖 /manager  ·  /autocreate on
 
 🔒 /login ka password save nahi hota. Manager credentials encrypted save hote hain.
 👇 Neeche buttons se guide ya settings kholein."""
@@ -40,7 +41,6 @@ HELP = f"""☁️ <b>MEGA RENAMER</b>
 OWNER_HELP = f"""
 {LINE}
 👑 <b>Owner controls</b>
-/manager — accounts aur files manage karein
 /auth <code>user_id</code> · /unauth <code>user_id</code>
 /users · /stats · /credentials
 /update · /updatestatus — host updater setup required"""
@@ -78,19 +78,25 @@ def bar(done, total, width=12):
     return "▰" * filled + "▱" * (width - filled)
 
 
+def keep_old_names(user):
+    # Old installations may have swap enabled from a previous default/choice.
+    # The new default applies until a user explicitly chooses a mode again.
+    return user.get("name_mode_version") == 1 and bool(user.get("swap"))
+
+
 def summary(user):
     return (
         f"🔤 <b>Prefix:</b> <code>{html.escape(user.get('prefix') or 'Not set')}</code>\n"
         f"📂 <b>Folder Rename: {ON if user.get('folders') else OFF}</b>\n"
-        f"🔁 <b>Swap Mode: {ON if user.get('swap') else OFF}</b>\n"
-        f"📝 <b>Naam:</b> {'Prefix + purana naam' if user.get('swap') else 'Sirf prefix'}"
+        f"🔁 <b>Swap Mode: {ON if keep_old_names(user) else OFF}</b>\n"
+        f"📝 <b>Naam:</b> {'Prefix + purana naam' if keep_old_names(user) else 'Sirf prefix'}"
     )
 
 
 def settings_keyboard(user):
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(f"📂 Folders: {'ON' if user.get('folders') else 'OFF'}", callback_data="toggle:folders"),
-         InlineKeyboardButton(f"📝 Naam: {'Prefix + purana' if user.get('swap') else 'Sirf prefix'}", callback_data="toggle:swap")],
+         InlineKeyboardButton(f"📝 Naam: {'Prefix + purana' if keep_old_names(user) else 'Sirf prefix'}", callback_data="toggle:swap")],
         [InlineKeyboardButton("🏠 Main menu", callback_data="home:overview")],
     ])
 
@@ -135,6 +141,8 @@ class MegaRenamerBot:
         self.busy_accounts = set()
         self.notified = {}
         self.fail_until = {}
+        self.signup_after = 0
+        self.signup_lock = asyncio.Lock()
         self.manager = None
         self.updater = UpdateCoordinator(self)
 
@@ -180,12 +188,13 @@ class MegaRenamerBot:
     def home_text(self, update):
         return HELP + (OWNER_HELP if self.is_owner(update) else "")
 
-    def home_buttons(self, update):
+    async def home_buttons(self, update):
         chat = update.effective_chat
-        return home_keyboard(bool(chat and chat.type == "private" and self.is_owner(update)))
+        user = await self.user(update) if update.effective_user else {}
+        return home_keyboard(bool(chat and chat.type == "private" and (self.is_owner(update) or user.get("authorized"))))
 
     async def start(self, update: Update, ctx):
-        await self.send(update, self.home_text(update), reply_markup=self.home_buttons(update))
+        await self.send(update, self.home_text(update), reply_markup=await self.home_buttons(update))
 
     async def on_home(self, update: Update, ctx):
         query = update.callback_query
@@ -200,7 +209,7 @@ class MegaRenamerBot:
                 await query.answer("⛔ Not authorized", show_alert=True)
                 return
             await query.answer()
-            await query.edit_message_text(f"⚙️ <b>Rename settings</b>\n{LINE}\n{summary(user)}\n\n<blockquote>❝ /rename ka naam mode button se badlein. ❞</blockquote>\nOwner: imported folders ke liye /jobsettings.",
+            await query.edit_message_text(f"⚙️ <b>Rename settings</b>\n{LINE}\n{summary(user)}\n\n<blockquote>❝ /rename ka naam mode button se badlein. ❞</blockquote>\nImported folders ke liye /jobsettings.",
                                           parse_mode=ParseMode.HTML, reply_markup=settings_keyboard(user))
             return
         await query.answer()
@@ -209,7 +218,7 @@ class MegaRenamerBot:
             await query.edit_message_text(GUIDE, parse_mode=ParseMode.HTML, reply_markup=keyboard)
         elif action == "overview":
             await query.edit_message_text(self.home_text(update), parse_mode=ParseMode.HTML,
-                                          reply_markup=self.home_buttons(update))
+                                          reply_markup=await self.home_buttons(update))
 
     async def my_id(self, update: Update, ctx):
         await self.send(update, f"🆔 Your ID: <code>{update.effective_user.id}</code>")
@@ -229,14 +238,18 @@ class MegaRenamerBot:
 
     def toggle(self, field, label):
         async def handler(update: Update, ctx):
-            val = not (await self.user(update)).get(field)
-            await self.store.update_user(update.effective_user.id, **{field: val})
+            user = await self.user(update)
+            val = not (keep_old_names(user) if field == "swap" else user.get(field))
+            fields = {field: val}
+            if field == "swap":
+                fields["name_mode_version"] = 1
+            await self.store.update_user(update.effective_user.id, **fields)
             await self.send(update, f"{label}: {ON if val else OFF}")
         return handler
 
     async def settings(self, update: Update, ctx):
         u = await self.user(update)
-        await self.send(update, f"⚙️ <b>Settings</b>\n{LINE}\n{summary(u)}\n\n<blockquote>❝ /rename ka naam mode button se badlein. ❞</blockquote>\nOwner: imported folders ke liye /jobsettings.", reply_markup=settings_keyboard(u))
+        await self.send(update, f"⚙️ <b>Settings</b>\n{LINE}\n{summary(u)}\n\n<blockquote>❝ /rename ka naam mode button se badlein. ❞</blockquote>\nImported folders ke liye /jobsettings.", reply_markup=settings_keyboard(u))
 
     async def on_toggle(self, update: Update, ctx):
         q = update.callback_query
@@ -245,10 +258,14 @@ class MegaRenamerBot:
             return
         field = q.data.split(":", 1)[1]
         u = await self.user(update)
-        await self.store.update_user(update.effective_user.id, **{field: not u.get(field)})
+        value = not (keep_old_names(u) if field == "swap" else u.get(field))
+        fields = {field: value}
+        if field == "swap":
+            fields["name_mode_version"] = 1
+        await self.store.update_user(update.effective_user.id, **fields)
         u = await self.user(update)
         await q.answer("Updated")
-        await q.edit_message_text(f"⚙️ <b>Settings</b>\n{LINE}\n{summary(u)}\n\n<blockquote>❝ /rename ka naam mode button se badlein. ❞</blockquote>\nOwner: imported folders ke liye /jobsettings.", parse_mode=ParseMode.HTML, reply_markup=settings_keyboard(u))
+        await q.edit_message_text(f"⚙️ <b>Settings</b>\n{LINE}\n{summary(u)}\n\n<blockquote>❝ /rename ka naam mode button se badlein. ❞</blockquote>\nImported folders ke liye /jobsettings.", parse_mode=ParseMode.HTML, reply_markup=settings_keyboard(u))
 
     @account_operation
     async def rename(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE, u):
@@ -262,7 +279,7 @@ class MegaRenamerBot:
         await self.run_rename(update, ctx, u, tg)
 
     async def run_rename(self, update, ctx, u, tg, *, get_client=None, expire_session=None):
-        prefix, folders, swap = u["prefix"], bool(u.get("folders")), bool(u.get("swap"))
+        prefix, folders, swap = u["prefix"], bool(u.get("folders")), keep_old_names(u)
         status = await self.send(update, "🔐 Connecting to MEGA…")
         t0 = time.perf_counter()
         last = [0.0]
@@ -468,8 +485,8 @@ class MegaRenamerBot:
 COMMANDS = [
     ("login", "Login to MEGA once"), ("prefix", "Set your prefix"), ("rename", "Rename everything"), ("logout", "Logout"), ("settings", "Settings panel"),
     ("folder", "Toggle folder rename"), ("swap", "Toggle keep-old-name mode"), ("id", "Show your ID"), ("start", "Help"),
-]
-OWNER_COMMANDS = COMMANDS + list(MANAGER_COMMANDS.items()) + [
+] + list(MANAGER_COMMANDS.items())
+OWNER_COMMANDS = COMMANDS + [
     ("auth", "Authorize a user"), ("unauth", "Remove a user"), ("users", "List users"), ("stats", "Bot stats"),
     ("update", "Update the deployment"), ("updatestatus", "Check the update"),
 ]

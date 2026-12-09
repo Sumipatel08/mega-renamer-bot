@@ -68,7 +68,7 @@ def test_credentials_are_private_owner_only_and_escape_message():
                 denied, ctx = callback(user, chat, button.callback_data)
                 await manager.guard(manager.on_credential_button)(denied, ctx)
                 denied.callback_query.message.reply_text.assert_not_awaited()
-                denied.callback_query.answer.assert_awaited_once_with("Owner's private chat only.", show_alert=True)
+                denied.callback_query.answer.assert_awaited_once_with("Authorized user's private chat only.", show_alert=True)
             allowed, ctx = callback(data=button.callback_data)
             await manager.guard(manager.on_credential_button)(allowed, ctx)
             sent = allowed.callback_query.message.reply_text.await_args

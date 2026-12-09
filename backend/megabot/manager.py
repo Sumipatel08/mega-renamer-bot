@@ -1,4 +1,4 @@
-"""Owner's account and file manager, adapted from Sumipatel08/Mega_handler."""
+"""Private account and file manager, adapted from Sumipatel08/Mega_handler."""
 import asyncio
 import html
 import random
@@ -111,7 +111,7 @@ JOB_SETTINGS_TEXT = (
 )
 
 
-def job_settings_keyboard(settings, keep_old=True):
+def job_settings_keyboard(settings, keep_old=False):
     rows = [[B(f"{label}: {'✅ ON' if settings[key] else '🚫 OFF'}", callback_data=f"jobtoggle:{key}")]
             for key, label in JOB_RENAME_LABELS.items()]
     rows.append([B(f"📝 Naam: {'Prefix + purana' if keep_old else 'Sirf prefix'}", callback_data="jobname:toggle")])
@@ -135,17 +135,27 @@ def describe(error):
 
 
 class Manager:
-    def __init__(self, renamer):
+    def __init__(self, renamer, user_id=None):
         self.renamer = renamer
-        self.db = renamer.store.db
+        self.user_id = renamer.owner_id if user_id is None else user_id
+        self.db = (renamer.store.db if self.user_id == renamer.owner_id
+                   else renamer.store.manager_db(self.user_id, renamer.owner_id))
+        self.indexes_ready = self.user_id == renamer.owner_id
         self.lock = asyncio.Lock()
         self.pending_signup = None
         self.signup_timer = None
-        self.signup_after = 0
         self.folder_job = None
         self.folder_job_timer = None
         self.auto_cancel = None
         self.auto_waiting = 0
+
+    @property
+    def signup_after(self):
+        return self.renamer.signup_after
+
+    @signup_after.setter
+    def signup_after(self, value):
+        self.renamer.signup_after = value
 
     def clear_signup(self):
         if self.signup_timer:
@@ -163,13 +173,17 @@ class Manager:
         @wraps(handler)
         async def guarded(update, ctx):
             chat = update.effective_chat
-            if not update.effective_user or not self.renamer.is_owner(update) or not chat or chat.type != "private":
+            user = update.effective_user
+            authorized = bool(user and user.id == self.user_id and (
+                self.user_id == self.renamer.owner_id or (await self.renamer.user(update)).get("authorized")
+            ))
+            if not authorized or not chat or chat.type != "private":
                 if update.callback_query:
-                    await update.callback_query.answer("Owner's private chat only.", show_alert=True)
+                    await update.callback_query.answer("Authorized user's private chat only.", show_alert=True)
                 elif handler.__name__ != "on_text" and update.effective_message:
                     if handler.__name__ in ("cmd_addaccount", "cmd_newaccount", "cmd_savecredentials"):
                         await self.delete_credentials(update)
-                    await update.effective_message.reply_text("Use this command in the owner's private chat.")
+                    await update.effective_message.reply_text("Use this command in your authorized private chat.")
                 return
             if handler.__name__ in ("cmd_addaccount", "cmd_newaccount", "cmd_savecredentials"):
                 await self.delete_credentials(update)
@@ -192,6 +206,15 @@ class Manager:
                 if queued:
                     await chat.send_message("Folder link queued; it will be processed after the current job.")
                 async with self.lock:
+                    if self.user_id != self.renamer.owner_id and not (await self.renamer.user(update)).get("authorized"):
+                        if update.callback_query:
+                            await update.callback_query.answer("Access revoked.", show_alert=True)
+                        else:
+                            await chat.send_message("Access revoked. Owner se authorization maangein.")
+                        return
+                    if not self.indexes_ready:
+                        await self.renamer.store.ensure_manager_indexes(self.db)
+                        self.indexes_ready = True
                     if self.renamer.updater.maintenance:
                         if update.callback_query:
                             await update.callback_query.answer("Update chal raha hai.", show_alert=True)
@@ -239,12 +262,12 @@ class Manager:
 
     @property
     def vault(self):
-        return CredentialVault(self.renamer.store)
+        return CredentialVault(self.renamer.store, self.db)
 
     async def account_client(self, acc):
         data = self.renamer.store.decode_session(acc)
         if not data:
-            owner = await self.renamer.store.get_user(self.renamer.owner_id) or {}
+            owner = await self.renamer.store.get_user(self.user_id) or {}
             if owner.get("email") == acc["email"]:
                 data = self.renamer.store.decode_session(owner)
         if not data:
@@ -252,16 +275,16 @@ class Manager:
         return MegaClient(self.renamer.http, data["sid"], data["mk"], data["uh"])
 
     async def expire_account(self, acc):
-        # A Manager account can share the owner's Renamer session. Clear both
+        # A Manager account can share this user's Renamer session. Clear both
         # copies only when they represent the same expired MEGA session.
         account_session = self.renamer.store.decode_session(acc)
         if acc.get("session"):
             await self.db.mega_accounts.update_one({"id": acc["id"]}, {"$unset": {"session": ""}})
-        owner = await self.renamer.store.get_user(self.renamer.owner_id) or {}
+        owner = await self.renamer.store.get_user(self.user_id) or {}
         owner_session = self.renamer.store.decode_session(owner)
         if (owner.get("email") == acc["email"] and owner_session and
                 (not account_session or owner_session.get("sid") == account_session.get("sid"))):
-            await self.renamer.store.logout(self.renamer.owner_id)
+            await self.renamer.store.logout(self.user_id)
 
     async def run(self, acc, op, *args):
         client = await self.account_client(acc)
@@ -409,7 +432,12 @@ class Manager:
         except Exception:
             await update.effective_chat.send_message("Credentials save confirm nahi hua; signup start nahi kiya. /credentials check karein.")
             return
-        self.signup_after = time.time() + 120
+        async with self.renamer.signup_lock:
+            if time.time() < max(self.signup_after, self.renamer.fail_until.get(update.effective_user.id, 0),
+                                 self.renamer.fail_until.get(email, 0)):
+                await update.effective_chat.send_message("Wait two minutes before another MEGA login or signup attempt. Credentials saved under /credentials.")
+                return
+            self.signup_after = time.time() + 120
         client = MegaClient(self.renamer.http)
         try:
             await ms.begin_signup(client, email, password, email.split("@", 1)[0])
@@ -483,14 +511,19 @@ class Manager:
         return {key: saved.get(key) if type(saved.get(key)) is bool else True for key in JOB_RENAME_LABELS}
 
     async def keep_original_names(self):
-        value = (await self.get_state()).get("job_keep_original")
-        return value if type(value) is bool else True
+        state = await self.get_state()
+        value = state.get("job_keep_original")
+        return state.get("job_name_mode_version") == 1 and value is True
 
     async def cmd_jobsettings(self, update, ctx):
         await update.effective_chat.send_message(
             JOB_SETTINGS_TEXT, parse_mode="HTML",
             reply_markup=job_settings_keyboard(await self.job_settings(), await self.keep_original_names()),
         )
+
+    async def on_open_job_settings(self, update, ctx):
+        await update.callback_query.answer()
+        await self.cmd_jobsettings(update, ctx)
 
     async def on_job_settings(self, update, ctx):
         query = update.callback_query
@@ -511,7 +544,7 @@ class Manager:
     async def on_job_name_mode(self, update, ctx):
         query = update.callback_query
         keep_old = not await self.keep_original_names()
-        await self.set_state(job_keep_original=keep_old)
+        await self.set_state(job_keep_original=keep_old, job_name_mode_version=1)
         await query.answer("Prefix + purana naam" if keep_old else "Sirf prefix")
         await query.edit_message_text(
             JOB_SETTINGS_TEXT, parse_mode="HTML",
@@ -583,7 +616,16 @@ class Manager:
             await self._auto_wait(0)
             await self.vault.save(email, password, state="signup_unconfirmed", overwrite=False)
             await self._auto_wait(0)
-            self.signup_after = time.time() + 120
+            while True:
+                async with self.renamer.signup_lock:
+                    await self._auto_wait(0)
+                    delay = max(self.signup_after, self.renamer.fail_until.get(update.effective_user.id, 0),
+                                self.renamer.fail_until.get(email, 0)) - time.time()
+                    if delay <= 0:
+                        self.signup_after = time.time() + 120
+                        break
+                await status.edit_text("Waiting between signup attempts…")
+                await self._auto_wait(delay)
             await ms.begin_signup(MegaClient(self.renamer.http), email, password, email.split("@", 1)[0])
             await status.edit_text("MEGA verification email ka wait ho raha hai…")
             code = await temporary_mail.wait_for_confirmation(self.renamer.http, inbox, cancelled=self.auto_cancel)
@@ -708,7 +750,7 @@ class Manager:
         if navigation:
             buttons.append(navigation)
         return (f"🔐 <b>Saved MEGA credentials</b> · {page + 1}/{pages}\n"
-                "Account chunein. Password sirf owner ki private chat mein dikhaya jayega."), K(buttons)
+                "Account chunein. Password sirf aapki private chat mein dikhaya jayega."), K(buttons)
 
     async def cmd_credentials(self, update, ctx):
         text, keyboard = await self.credential_list()
@@ -1289,21 +1331,33 @@ MANAGER_COMMANDS = {
 def attach_manager(app, renamer):
     manager = Manager(renamer)
     renamer.manager = manager
-    for name in MANAGER_COMMANDS:
-        handler = manager.cmd_start if name == "manager" else getattr(manager, f"cmd_{name}")
-        app.add_handler(CommandHandler(name, manager.guard(handler), filters=filters.UpdateType.MESSAGE))
-    app.add_handler(CommandHandler("myid", renamer.my_id))
-    async def open_job_settings(update, ctx):
-        await update.callback_query.answer()
-        await manager.cmd_jobsettings(update, ctx)
+    renamer.managers = {renamer.owner_id: manager}
 
-    app.add_handler(CallbackQueryHandler(manager.guard(open_job_settings), pattern=r"^jobsettings$"))
-    app.add_handler(CallbackQueryHandler(manager.guard(manager.on_autocreate_toggle), pattern=r"^autocreatetoggle$"))
-    app.add_handler(CallbackQueryHandler(manager.guard(manager.on_job_settings), pattern=r"^jobtoggle:(root|folders|files)$"))
-    app.add_handler(CallbackQueryHandler(manager.guard(manager.on_job_name_mode), pattern=r"^jobname:toggle$"))
-    app.add_handler(CallbackQueryHandler(manager.guard(manager.on_credential_button), pattern=r"^cred:(?:p:\d{1,6}|[vrd]:[0-9a-f]{32})$"))
+    def route(method):
+        async def dispatch(update, ctx):
+            user = update.effective_user
+            chat = update.effective_chat
+            instance = manager
+            if user and user.id != renamer.owner_id and chat and chat.type == "private":
+                if (await renamer.user(update)).get("authorized"):
+                    instance = renamer.managers.get(user.id)
+                    if instance is None:
+                        instance = Manager(renamer, user.id)
+                        renamer.managers[user.id] = instance
+            return await instance.guard(getattr(instance, method))(update, ctx)
+        return dispatch
+
+    for name in MANAGER_COMMANDS:
+        method = "cmd_start" if name == "manager" else f"cmd_{name}"
+        app.add_handler(CommandHandler(name, route(method), filters=filters.UpdateType.MESSAGE))
+    app.add_handler(CommandHandler("myid", renamer.my_id))
+    app.add_handler(CallbackQueryHandler(route("on_open_job_settings"), pattern=r"^jobsettings$"))
+    app.add_handler(CallbackQueryHandler(route("on_autocreate_toggle"), pattern=r"^autocreatetoggle$"))
+    app.add_handler(CallbackQueryHandler(route("on_job_settings"), pattern=r"^jobtoggle:(root|folders|files)$"))
+    app.add_handler(CallbackQueryHandler(route("on_job_name_mode"), pattern=r"^jobname:toggle$"))
+    app.add_handler(CallbackQueryHandler(route("on_credential_button"), pattern=r"^cred:(?:p:\d{1,6}|[vrd]:[0-9a-f]{32})$"))
     app.add_handler(CallbackQueryHandler(
-        manager.guard(manager.on_button),
+        route("on_button"),
         pattern=r"^(?:(?:accs|auto|fo|wp)$|(?:ua|rx|rc|o|s|i|sh|d|dx|m|mv|mc|r|n):)",
     ))
-    app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, manager.guard(manager.on_text)))
+    app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, route("on_text")))

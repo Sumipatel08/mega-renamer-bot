@@ -5,7 +5,7 @@ import pytest
 from telegram import Update
 from telegram.ext import CallbackQueryHandler
 
-from megabot.bot import MegaRenamerBot, build_application, new_name
+from megabot.bot import MegaRenamerBot, build_application, keep_old_names, new_name
 from megabot.client import Node, Tree
 from megabot.manager import Manager
 from megabot import manager_service as ms
@@ -20,30 +20,58 @@ def test_original_filename_rules_are_preserved_for_existing_rename():
     assert new_name("Season.02", "Channel", False, is_file=False) == "Channel"
 
 
-def test_import_mode_is_owner_only_saved_and_defaults_to_keep_names():
+def test_legacy_swap_preference_uses_only_prefix_until_user_changes_it():
+    async def check(store):
+        bot = MegaRenamerBot(store, OWNER)
+        tree = Tree(root="drive")
+        tree.add(Node("file", "drive", 0, "Movie.mkv", {"n": "Movie.mkv"}, [], []))
+        client = SimpleNamespace(fetch_tree=AsyncMock(return_value=tree), rename_many=AsyncMock(return_value=([], 0)))
+        status = SimpleNamespace(edit_text=AsyncMock())
+        bot.send = AsyncMock(return_value=status)
+        req, ctx = update()
+        req.effective_user.username = "test"
+        try:
+            await store.update_user(OWNER, prefix="Channel", swap=True)
+            user = await store.get_user(OWNER)
+            assert keep_old_names(user) is False
+            await bot.run_rename(req, ctx, user, req.effective_user, get_client=AsyncMock(return_value=client))
+            assert client.rename_many.await_args.args[0][0][1] == "Channel.mkv"
+            assert (await store.db.rename_jobs.find_one({}))["mode"] == "replace"
+            await bot.toggle("swap", "Swap")(req, ctx)
+            assert keep_old_names(await store.get_user(OWNER)) is True
+            await bot.toggle("swap", "Swap")(req, ctx)
+            assert keep_old_names(await store.get_user(OWNER)) is False
+        finally:
+            await bot.http.aclose()
+    run(check)
+
+
+def test_import_mode_defaults_to_prefix_only_and_resets_legacy_preference():
     async def check(store):
         bot = MegaRenamerBot(store, OWNER)
         manager = Manager(bot)
         try:
-            assert await manager.keep_original_names() is True
+            assert await manager.keep_original_names() is False
+            await manager.set_state(job_keep_original=True)
+            assert await manager.keep_original_names() is False
             denied, ctx = update(owner=OWNER + 1)
             denied.callback_query = SimpleNamespace(data="jobname:toggle", answer=AsyncMock(), edit_message_text=AsyncMock())
             await manager.guard(manager.on_job_name_mode)(denied, ctx)
-            assert await manager.keep_original_names() is True
-            denied.callback_query.answer.assert_awaited_once_with("Owner's private chat only.", show_alert=True)
+            assert await manager.keep_original_names() is False
+            denied.callback_query.answer.assert_awaited_once_with("Authorized user's private chat only.", show_alert=True)
             group, ctx = update(owner=OWNER, chat_type="group")
             group.callback_query = SimpleNamespace(data="jobname:toggle", answer=AsyncMock(), edit_message_text=AsyncMock())
             await manager.guard(manager.on_job_name_mode)(group, ctx)
-            assert await manager.keep_original_names() is True
+            assert await manager.keep_original_names() is False
             req, ctx = update()
             req.callback_query = SimpleNamespace(data="jobname:toggle", answer=AsyncMock(), edit_message_text=AsyncMock())
             await manager.guard(manager.on_job_name_mode)(req, ctx)
-            assert await Manager(bot).keep_original_names() is False
-            assert "Sirf prefix" in req.callback_query.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard[-1][0].text
+            assert await Manager(bot).keep_original_names() is True
+            assert "Prefix + purana" in req.callback_query.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard[-1][0].text
             await manager.guard(manager.on_job_name_mode)(req, ctx)
-            assert await manager.keep_original_names() is True
+            assert await manager.keep_original_names() is False
             await manager.set_state(job_keep_original="invalid")
-            assert await manager.keep_original_names() is True
+            assert await manager.keep_original_names() is False
         finally:
             await bot.http.aclose()
     run(check)
@@ -56,11 +84,11 @@ def test_newjob_snapshots_name_mode_for_the_pending_job(initial):
         manager = Manager(bot)
         try:
             await store.update_user(OWNER, prefix="Channel")
-            await manager.set_state(job_keep_original=initial)
+            await manager.set_state(job_keep_original=initial, job_name_mode_version=1)
             req, ctx = update()
             await manager.guard(manager.cmd_newjob)(req, ctx)
             assert manager.folder_job.get("keep_old", True) is initial
-            await manager.set_state(job_keep_original=not initial)
+            await manager.set_state(job_keep_original=not initial, job_name_mode_version=1)
             manager.folder_job["url"] = "https://mega.nz/folder/ABCDEFGH#key"
             account = {"id": "account", "email": "test@example.invalid"}
             with patch.object(manager, "save_link", new=AsyncMock()) as save:
@@ -126,7 +154,7 @@ def test_saveprefix_respects_mode_and_escapes_telegram_output(keep_old, expected
             raise AssertionError(fn)
         req, _ = update()
         try:
-            await manager.set_state(prefix="Channel", job_keep_original=keep_old)
+            await manager.set_state(prefix="Channel", job_keep_original=keep_old, job_name_mode_version=1)
             with patch.object(manager, "run", new=operation), \
                     patch.object(manager, "refresh_storage", new=AsyncMock(return_value={"used": 0, "total": 1000})), \
                     patch.object(manager, "get_share_link", new=AsyncMock(return_value="https://mega.nz/folder/NEW#key")), \

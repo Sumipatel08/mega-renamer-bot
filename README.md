@@ -8,11 +8,23 @@
 
 <!-- coderabbit-ai-generated-section:v1:bdf042eb9e712f860e44c51b551feb8670b738c82fd3f0818af3111455a20396 -->
 
-One Telegram bot for bulk renaming and for managing multiple MEGA accounts. Authorized users retain the Renamer commands and their own saved sessions. The owner can also manage accounts and files from a private chat.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:3bf81892790d49e85e7b801dec5cfd9cd9882002490cb137b00120b9ececf85e -->
+
+One Telegram bot for bulk renaming and for managing multiple MEGA accounts. The owner and approved users can manage their own accounts and files in a private chat.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 **New: saved Manager account credentials**
 
-- In the owner's private bot chat, send `/credentials` and select an account to view its saved MEGA email and password.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:e2cad972eba66c1dbf2132c102054c36f0a8971831cc3b62294761d56a834076 -->
+
+- In your private bot chat, send `/credentials` and select one of your managed accounts to view its saved MEGA email and password. Each approved user's accounts, credentials, settings and pending jobs are isolated; existing owner data stays with the owner.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - To save a password for an existing managed account, use `/savecredentials email password`. The password is not verified by this command. Previously unsaved passwords cannot be recovered.
 - Manager credentials are encrypted using `SESSION_SECRET`. Keep the same secret and MongoDB volume when deploying updates. The normal Renamer `/login` does not save passwords.
 - Deploy this branch to your server before using these commands. Telegram bot chats are not end-to-end encrypted; delete the revealed message after copying it.
@@ -41,7 +53,13 @@ One Telegram bot for bulk renaming and for managing multiple MEGA accounts. Auth
 <!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
-- Browse and select a save folder with `/folders`. Paste a file or folder MEGA link in the owner's private chat to copy it. Copied items include a share link when MEGA permits sharing.
+- Browse and select a save folder with `/folders`. <!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:601fa53d1af222217e37e2f525e784288c2437102d07955a735196bc78b599b3 -->
+
+Paste a file or folder MEGA link in your private chat to copy it.
+
+<!-- /coderabbit-ai-generated:v1 --> Copied items include a share link when MEGA permits sharing.
 - Use `/search name` to find items and `/auto` to choose the account with the most available space for imports. File and folder actions include rename, move, share, and move to Rubbish Bin.
 - `/prefix` controls bulk rename. `/saveprefix` controls the prefix of newly imported folders. `/renameactive` bulk renames the selected Manager account; `/rename` still uses the normal Renamer session.
 <!-- coderabbit-ai-generated:v1 -->
@@ -58,7 +76,13 @@ One Telegram bot for bulk renaming and for managing multiple MEGA accounts. Auth
 
 <!-- coderabbit-ai-generated-section:v1:1a4e5f7874f31ab3ff2cf60e22922b96c0cc11c79043ed32822dd7144a166901 -->
 
-- `/newjob all`, `/newjob files` and `/newjob root` remain available as one-job overrides. They do not change saved switches. `/jobsettings` also lets the owner choose **Prefix + purana naam** or **Sirf prefix** for new folder jobs and the root folder renamed by `/saveprefix`. Existing and new installations default to preserving the original name. A new job snapshots its choice; changing the setting affects later jobs. In prefix-only mode, file extensions are kept and files with the same extension may receive the same name. `/rename` and `/renameactive` continue to use `/swap` independently.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:486a08733bf3d945f35c978310b0a4fe58f05993f434a04539724aaf3dadf5f2 -->
+
+- `/newjob all`, `/newjob files` and `/newjob root` remain available as one-job overrides. They do not change saved switches. `/jobsettings` lets each approved user choose **Prefix + purana naam** or **Sirf prefix** for new folder jobs and the root folder renamed by `/saveprefix`. Existing and new installations now default to **Sirf prefix**; the previous saved name mode is reset until the user chooses a mode again. A new job snapshots its choice; changing the setting affects later jobs. File extensions are kept and files with the same extension may receive the same name. `/rename` and `/renameactive` use `/swap` independently; their previous saved swap mode is also reset once.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 
@@ -78,7 +102,13 @@ One Telegram bot for bulk renaming and for managing multiple MEGA accounts. Auth
 
 <!-- coderabbit-ai-generated-section:v1:fb0aff76f5ab6d0562a0873c7b83278fe8684875c9521f241619100f8132b9d3 -->
 
-Both command sets share one Telegram poller and serialize work on the same MEGA account. Manager credentials and MEGA sessions are encrypted with `SESSION_SECRET` in MongoDB; `/login` for the Renamer alone still does not save passwords. Use `/credentials` in the owner’s private bot chat to view or delete saved Manager credentials. Telegram bot chats are not end-to-end encrypted and revealed messages remain in chat until deleted. `/savecredentials email password` saves an existing managed account’s password without verifying it; 2FA codes are never saved. Previously unsaved passwords cannot be recovered. Keep the MongoDB volume and original `SESSION_SECRET`; losing either can make credentials inaccessible. Reconnect expired Manager sessions explicitly with `/addaccount`. If a copy fails or the response is uncertain, check the destination before trying again.
+Both command sets share one Telegram poller and serialize work on the same MEGA account. Manager credentials and MEGA sessions are encrypted with `SESSION_SECRET` in MongoDB; `/login` for the Renamer alone still does not save passwords. <!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:e3357cfd30cfca3f8898b3a9b50a5841f735c98c69e341976f99ac6d670e36ea -->
+
+Use `/credentials` in your private bot chat to view or delete your saved Manager credentials.
+
+<!-- /coderabbit-ai-generated:v1 --> Telegram bot chats are not end-to-end encrypted and revealed messages remain in chat until deleted. `/savecredentials email password` saves an existing managed account’s password without verifying it; 2FA codes are never saved. Previously unsaved passwords cannot be recovered. Keep the MongoDB volume and original `SESSION_SECRET`; losing either can make credentials inaccessible. Reconnect expired Manager sessions explicitly with `/addaccount`. If a copy fails or the response is uncertain, check the destination before trying again.
 
 <!-- /coderabbit-ai-generated:v1 -->
 

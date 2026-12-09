@@ -253,7 +253,7 @@ def test_save_public_folder_resolves_copy_and_never_retries(reply, expected):
             session = MegaClient(http, "saved", master_key, "owner")
             link_key = master_key if expected == "wrong_key" else share_key
             url = f"https://mega.nz/folder/{public_handle}#{a32_to_b64(link_key)}"
-            manager = Manager(SimpleNamespace(store=SimpleNamespace(db=None)))
+            manager = Manager(SimpleNamespace(owner_id=OWNER, store=SimpleNamespace(db=None)))
             acc = {"id": "one", "label": "Test", "save_folder": dest_handle}
             manager.account_client = AsyncMock(return_value=session)
             manager.refresh_storage = AsyncMock(return_value={"used": 0, "total": 1000})
@@ -422,7 +422,7 @@ def test_new_folder_job_targets_only_created_account_and_imported_tree(scope, re
 
             async def rename(items):
                 assert {node.h for node, _ in items} == renamed
-                assert all(name.startswith("Channel ") for _, name in items)
+                assert all(name == ("Channel.mkv" if node.is_file else "Channel") for node, name in items)
                 return items, 0
             mock_client.rename_many.side_effect = rename
 
@@ -696,7 +696,7 @@ def test_new_job_all_switches_off_allows_no_prefix():
             req, ctx = update()
             await manager.guard(manager.cmd_newjob)(req, ctx)
             assert manager.folder_job == {
-                "prefix": None, "scope": {"root": False, "folders": False, "files": False},
+                "prefix": None, "scope": {"root": False, "folders": False, "files": False}, "keep_old": False,
             }
         finally:
             manager.clear_folder_job()
@@ -875,8 +875,9 @@ def test_automatic_folder_creates_one_account_then_imports_and_shares():
                 assert args[1] == generated_passwords[0]
                 await save(args[0], saved)
                 return saved
-            async def finish(req, url, *, account, job_prefix, job_scope, cancelled):
+            async def finish(req, url, *, account, job_prefix, job_scope, cancelled, job_keep_old):
                 events.append("copy-rename-share")
+                assert job_keep_old is False
                 assert account["email"] == "synthetic@example.invalid"
                 assert url.endswith("#key") and job_prefix == "Channel"
                 assert job_scope == {"root": False, "folders": True, "files": True}
@@ -1126,7 +1127,8 @@ def test_automatic_folder_messages_are_queued_and_serialized():
             await store.update_user(OWNER, prefix="Channel")
             await manager.set_state(auto_create=True)
 
-            async def process(req, url, prefix, scope):
+            async def process(req, url, prefix, scope, *, keep_old):
+                assert keep_old is False
                 calls.append(url)
                 if len(calls) == 1:
                     entered.set()
@@ -1164,7 +1166,8 @@ def test_queued_auto_link_is_not_processed_after_mode_stops():
         try:
             await store.update_user(OWNER, prefix="Channel")
             await manager.set_state(auto_create=True)
-            async def process(req, url, prefix, scope):
+            async def process(req, url, prefix, scope, *, keep_old):
+                assert keep_old is False
                 calls.append(url)
                 entered.set()
                 await release.wait()

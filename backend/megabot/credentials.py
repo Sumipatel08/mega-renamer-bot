@@ -1,4 +1,4 @@
-"""Encrypted, owner-managed MEGA credentials; never used for automatic login."""
+"""Encrypted, user-managed MEGA credentials; never used for automatic login."""
 import hashlib
 import uuid
 from datetime import datetime, timezone
@@ -20,8 +20,8 @@ class CredentialConflict(Exception):
 
 
 class CredentialVault:
-    def __init__(self, store):
-        self.collection = store.db.manager_credentials
+    def __init__(self, store, db=None):
+        self.collection = (store.db if db is None else db).manager_credentials
         self.fernet = store.fernet
 
     def encrypt(self, text):
