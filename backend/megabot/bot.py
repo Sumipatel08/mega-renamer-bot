@@ -34,6 +34,7 @@ HELP = f"""☁️ <b>MEGA RENAMER</b>
 ⚙️ /settings  ·  📂 /folder  ·  🔁 /swap
 🆔 /id  ·  🚪 /logout
 🤖 /manager  ·  /autocreate on
+📥 /inbox — text, images aur files save karein
 
 🔒 /login ka password save nahi hota. Manager credentials encrypted save hote hain.
 👇 Neeche buttons se guide ya settings kholein."""

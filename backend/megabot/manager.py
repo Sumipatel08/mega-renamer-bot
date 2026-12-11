@@ -16,6 +16,7 @@ from . import manager_service as ms
 from . import temporary_mail
 from .client import MegaClient, MegaError
 from .credentials import CredentialConflict, CredentialUnavailable, CredentialVault
+from .inbox import Inbox, valid_name
 from .names import new_name
 
 
@@ -65,6 +66,8 @@ HELP = (
     "✏️ /renameactive ➥ selected account mein bulk rename\n"
     "📊 /status ➥ abhi ka account\n"
     "🔐 /credentials ➥ saved account details (private chat)\n"
+    "📥 /inbox ➥ saved text aur files\n"
+    "🤖 /inboxauto on|off ➥ naye items MEGA par upload\n"
     "🖼 /wallpaper ➥ anime wallpaper\n\n"
     "🔗 " + sb("MEGA link bhejo") + " ➥ cloud mein save + aapka share link + rename button"
     + CREDIT
@@ -191,20 +194,23 @@ class Manager:
                 await handler(update, ctx)
                 return
             queued = False
+            queued_inbox = False
             if self.lock.locked():
                 text = getattr(update.effective_message, "text", "") or ""
                 links = ms.LINK_RE.findall(text) if handler.__name__ == "on_text" else []
-                automatic = (await self.get_state()).get("auto_create", False) if links else False
-                if not automatic or self.folder_job or not all(ms.is_folder_link(url) for url in links):
+                state = await self.get_state()
+                automatic = state.get("auto_create", False) if links else False
+                queued_inbox = handler.__name__ == "on_media" or (handler.__name__ == "on_text" and not links and not self.folder_job and not state.get("pending") and not state.get("inbox_rename_id"))
+                if not queued_inbox and (not automatic or self.folder_job or not all(ms.is_folder_link(url) for url in links)):
                     return await self.busy(update)
                 if self.auto_waiting >= 10:
-                    await chat.send_message("Automatic folder queue is full. Send this link later.")
+                    await chat.send_message("Inbox queue full hai. Message thodi der baad dobara bhejein." if queued_inbox else "Automatic folder queue is full. Send this link later.")
                     return
                 self.auto_waiting += 1
                 queued = True
             try:
                 if queued:
-                    await chat.send_message("Folder link queued; it will be processed after the current job.")
+                    await chat.send_message("Inbox message queued; current job ke baad save hoga." if queued_inbox else "Folder link queued; it will be processed after the current job.")
                 async with self.lock:
                     if self.user_id != self.renamer.owner_id and not (await self.renamer.user(update)).get("authorized"):
                         if update.callback_query:
@@ -221,7 +227,7 @@ class Manager:
                         else:
                             await chat.send_message("⏳ Update chal raha hai. Thodi der baad try karein.")
                         return
-                    if queued and (not (await self.get_state()).get("auto_create", False) or self.folder_job):
+                    if queued and not queued_inbox and (not (await self.get_state()).get("auto_create", False) or self.folder_job):
                         await chat.send_message("Queued folder was not processed because automatic mode stopped or another job started.")
                         return
                     # Reserve managed emails to avoid overlap with Renamer operations.
@@ -1143,6 +1149,17 @@ class Manager:
 
     async def on_text(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         text = update.message.text.strip()
+        state = await self.get_state()
+        rename_id = state.get("inbox_rename_id")
+        if rename_id:
+            inbox = Inbox(self)
+            if not valid_name(text):
+                await update.message.reply_text("Valid filename bhejein (200 characters tak; / aur line breaks nahi).")
+                return
+            result = await inbox.items.update_one({"_id": rename_id, "user_id": self.user_id}, {"$set": {"name": text}})
+            await self.set_state(inbox_rename_id=None)
+            await update.message.reply_text("✅ Inbox filename update hua." if result.modified_count else "Item nahi mila ya filename same hai. /inbox check karein.")
+            return
         links = ms.LINK_RE.findall(text)
         if self.folder_job and not self.folder_job.get("url"):
             if len(links) != 1 or not ms.is_folder_link(links[0]):
@@ -1175,6 +1192,10 @@ class Manager:
             return
         pending = (await self.get_state()).get("pending")
         if not pending:
+            try:
+                await Inbox(self).save_text(update, update.message.text)
+            except Exception:
+                await update.message.reply_text("Inbox mein save confirm nahi hua. Dobara bhejne se pehle /inbox check karein.")
             return
         await self.set_state(pending=None)
         acc = await self.get_account(pending["acc"])
@@ -1194,6 +1215,29 @@ class Manager:
             await update.message.reply_text(tv, parse_mode="Markdown", reply_markup=kb)
         except Exception as e:
             await update.message.reply_text(f"Nahi hua: {describe(e)}")
+
+    async def on_media(self, update, ctx):
+        try:
+            await Inbox(self).save_media(update, ctx)
+        except Exception:
+            await update.message.reply_text("Inbox mein save confirm nahi hua. Dobara bhejne se pehle /inbox check karein.")
+
+    async def cmd_inbox(self, update, ctx):
+        text, kb = await Inbox(self).listing(0)
+        await update.effective_chat.send_message(text, parse_mode="HTML", reply_markup=kb)
+
+    async def cmd_cancelinbox(self, update, ctx):
+        await self.set_state(inbox_rename_id=None)
+        await update.effective_chat.send_message("Inbox rename cancel hua.")
+
+    async def cmd_inboxauto(self, update, ctx):
+        if len(ctx.args) != 1 or ctx.args[0].lower() not in ("on", "off"):
+            await update.effective_chat.send_message("Use /inboxauto on ya /inboxauto off.")
+            return
+        await Inbox(self).set_auto(update, ctx.args[0].lower() == "on")
+
+    async def on_inbox_button(self, update, ctx):
+        await Inbox(self).button(update, ctx)
 
     async def on_button(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         q = update.callback_query
@@ -1316,6 +1360,9 @@ MANAGER_COMMANDS = {
     "cancelnewaccount": "Cancel pending signup",
     "accounts": "View and switch accounts",
     "credentials": "View saved MEGA credentials privately",
+    "inbox": "View saved Telegram messages and files",
+    "inboxauto": "Toggle automatic inbox uploads",
+    "cancelinbox": "Cancel inbox rename",
     "savecredentials": "Save credentials for a managed account",
     "folders": "Browse MEGA folders and files",
     "newfolder": "Create a folder",
@@ -1356,8 +1403,10 @@ def attach_manager(app, renamer):
     app.add_handler(CallbackQueryHandler(route("on_job_settings"), pattern=r"^jobtoggle:(root|folders|files)$"))
     app.add_handler(CallbackQueryHandler(route("on_job_name_mode"), pattern=r"^jobname:toggle$"))
     app.add_handler(CallbackQueryHandler(route("on_credential_button"), pattern=r"^cred:(?:p:\d{1,6}|[vrd]:[0-9a-f]{32})$"))
+    app.add_handler(CallbackQueryHandler(route("on_inbox_button"), pattern=r"^ib:(?:p:\d{1,6}|[vruoaxdzy]:[0-9a-f]{32})$"))
     app.add_handler(CallbackQueryHandler(
         route("on_button"),
         pattern=r"^(?:(?:accs|auto|fo|wp)$|(?:ua|rx|rc|o|s|i|sh|d|dx|m|mv|mc|r|n):)",
     ))
     app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, route("on_text")))
+    app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & (filters.PHOTO | filters.Document.ALL | filters.VIDEO | filters.AUDIO | filters.VOICE | filters.ANIMATION | filters.VIDEO_NOTE | filters.Sticker.ALL), route("on_media")))

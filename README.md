@@ -35,7 +35,15 @@ One Telegram bot for bulk renaming and for managing multiple MEGA accounts. The 
 
 <!-- coderabbit-ai-generated-section:v1:82d7a5db9e96cec516ac18792629051bda57b535d5da22cb9a8d19bb4e1afda1 -->
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:4469d33698481f8f348a05874cc73cc104d44e4ea23419ed0e463ee7f84c740e -->
+
 - Send `/manager` to open the account and folder menu. Add an account with `/addaccount email password [2fa]`, then use `/accounts` to select it.
+- Send or forward text, photos or files in your authorized private bot chat. The encrypted inbox is available through `/inbox`: open an item, rename it, download it, upload it to the selected MEGA account and folder, or enable auto-add for future items. Text is saved as a UTF-8 `.txt` file. Telegram hosted Bot API downloads are limited to 20 MB.
+- `/inboxauto on` saves the current selected account and folder as the destination for future inbox items; `/inboxauto off` stops automatic uploads. A failed or interrupted upload has an uncertain outcome: inspect the MEGA folder before manually unlocking a retry. Existing MEGA link handling and Manager rename prompts take precedence over inbox text. Keep the MongoDB volume and original `SESSION_SECRET` to retain inbox data.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - To create a new account for each folder link, set `/prefix`, choose `/jobsettings`, and send `/autocreate on`. Each folder link then creates a new temporary inbox from [mail.tm](https://mail.tm), attempts one MEGA signup and verification, copies the folder, applies the selected rename options, and returns a share link when all steps succeed. Send `/autocreate off` to restore normal link handling; `/cancelauto` requests cancellation.
 <!-- coderabbit-ai-generated:v1 -->
 
