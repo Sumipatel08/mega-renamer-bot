@@ -105,6 +105,7 @@ class Inbox:
         ident = item["_id"]
         buttons = [[B("✏️ Rename", callback_data=f"ib:r:{ident}"), B("☁️ MEGA upload", callback_data=f"ib:u:{ident}")],
                    [B("📥 Open", callback_data=f"ib:o:{ident}"), B("🤖 Auto-add", callback_data=f"ib:a:{ident}")],
+                   [B("📣 Promo file chunein", callback_data=f"ib:f:{ident}")],
                    [B("🗑 Delete", callback_data=f"ib:x:{ident}"), B("📋 Inbox", callback_data="ib:p:0")]]
         if item.get("upload_state") in ("uploading", "uncertain"):
             buttons.append([B("🔄 Result check karke retry unlock", callback_data=f"ib:z:{ident}")])
@@ -214,8 +215,12 @@ class Inbox:
         elif action == "a":
             enabled = not bool((await self.manager.get_state()).get("inbox_auto"))
             await self.set_auto(update, enabled)
+        elif action == "f":
+            await self.manager.set_state(promotion_item_id=value)
+            await q.message.reply_text("📣 Promo file set ho gayi. Har agle MEGA link ke saath add hogi. Settings: /promo")
         elif action == "x":
-            await q.edit_message_text("Inbox item delete karein?", reply_markup=K([[B("Haan, delete", callback_data=f"ib:d:{value}"), B("Nahi", callback_data=f"ib:v:{value}")]]))
+            selected = (await self.manager.get_state()).get("promotion_item_id") == value
+            await q.edit_message_text("Inbox item delete karein?" + (" Isse promo setting bhi band hogi." if selected else ""), reply_markup=K([[B("Haan, delete", callback_data=f"ib:d:{value}"), B("Nahi", callback_data=f"ib:v:{value}")]]))
         elif action == "z" and item.get("upload_state") in ("uploading", "uncertain"):
             await q.edit_message_text("MEGA folder check kiya? Agar file wahan hai, retry se duplicate ban sakta hai.", reply_markup=K([[B("Check kiya, retry unlock", callback_data=f"ib:y:{value}"), B("Nahi", callback_data=f"ib:v:{value}")]]))
         elif action == "y":
@@ -225,6 +230,8 @@ class Inbox:
             try:
                 await self.bucket.delete(item["blob"])
                 await self.items.delete_one({"_id": value, "user_id": self.uid})
+                if (await self.manager.get_state()).get("promotion_item_id") == value:
+                    await self.manager.set_state(promotion_item_id=None)
             except Exception:
                 await q.message.reply_text("Item delete confirm nahi hua. /inbox check karein.")
                 return

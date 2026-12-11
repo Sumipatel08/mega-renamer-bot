@@ -14,6 +14,7 @@ from telegram.helpers import escape_markdown
 
 from . import manager_service as ms
 from . import temporary_mail
+from . import promotion
 from .client import MegaClient, MegaError
 from .credentials import CredentialConflict, CredentialUnavailable, CredentialVault
 from .inbox import Inbox, valid_name
@@ -68,6 +69,7 @@ HELP = (
     "🔐 /credentials ➥ saved account details (private chat)\n"
     "📥 /inbox ➥ saved text aur files\n"
     "🤖 /inboxauto on|off ➥ naye items MEGA par upload\n"
+    "📣 /promo ➥ har imported link ke liye promo file\n"
     "🖼 /wallpaper ➥ anime wallpaper\n\n"
     "🔗 " + sb("MEGA link bhejo") + " ➥ cloud mein save + aapka share link + rename button"
     + CREDIT
@@ -1046,6 +1048,11 @@ class Manager:
                         "bot ki private chat mein /addaccount email password [2fa] se account reconnect karein."
                     )
                 return
+            try:
+                promo = await promotion.prepare(self)
+            except promotion.PromotionError as error:
+                await msg.edit_text(f"Link copy shuru nahi hui: {error}")
+                return False
             check_cancelled()
             payload = await self.run(acc, ms.public_folder_nodes if is_folder else ms.link_info, url)
             check_cancelled()
@@ -1114,6 +1121,16 @@ class Manager:
                     li["name"] = renamed
                 except Exception as e:
                     await msg.edit_text(f"Link saved, but folder rename failed: {describe(e)}")
+                    return False
+            check_cancelled()
+            if promo:
+                try:
+                    added = await promotion.add_to_import(self, acc, new_h, is_folder, promo)
+                    if is_folder:
+                        expected_count += added
+                    extra += "\n📣 Promo file add hui" + ("" if is_folder else " (saved file ke bagal wale promo folder mein)")
+                except Exception:
+                    await msg.edit_text("Link copy ho gayi, lekin promo add confirm nahi hua. Destination check karein; duplicate se bachne ke liye link automatically retry nahi hogi.")
                     return False
             check_cancelled()
             share = ""
@@ -1235,6 +1252,33 @@ class Manager:
             await update.effective_chat.send_message("Use /inboxauto on ya /inboxauto off.")
             return
         await Inbox(self).set_auto(update, ctx.args[0].lower() == "on")
+
+    async def cmd_promo(self, update, ctx):
+        if ctx.args:
+            if len(ctx.args) == 1 and ctx.args[0].lower() == "off":
+                await self.set_state(promotion_item_id=None)
+                await update.effective_chat.send_message("📣 Promo OFF. Inbox file safe hai.")
+            else:
+                await update.effective_chat.send_message("Use /promo ya /promo off. File select karne ke liye /inbox kholein.")
+            return
+        state = await self.get_state()
+        ident = state.get("promotion_item_id")
+        item = await Inbox(self).item(ident) if ident else None
+        selected = html.escape(item['name']) if item else ("Unavailable: /inbox se dobara chunein" if ident else "OFF")
+        folder = html.escape(state.get("promotion_folder_name") or "Promotional")
+        await update.effective_chat.send_message(
+            f"📣 <b>Promo settings</b>\nFile: <code>{selected}</code>\nFolder: <code>{folder}</code>\n"
+            "Select: /inbox → Promo file chunein\nNaam: /promoname naam\nBand: /promo off",
+            parse_mode="HTML",
+        )
+
+    async def cmd_promoname(self, update, ctx):
+        name = " ".join(ctx.args).strip()
+        if not valid_name(name) or len(name) > 50:
+            await update.effective_chat.send_message("Use /promoname folder naam (1–50 characters; / aur line breaks nahi).")
+            return
+        await self.set_state(promotion_folder_name=name)
+        await update.effective_chat.send_message(f"📣 Promo folder naam set: <code>{html.escape(name)}</code>", parse_mode="HTML")
 
     async def on_inbox_button(self, update, ctx):
         await Inbox(self).button(update, ctx)
@@ -1363,6 +1407,8 @@ MANAGER_COMMANDS = {
     "inbox": "View saved Telegram messages and files",
     "inboxauto": "Toggle automatic inbox uploads",
     "cancelinbox": "Cancel inbox rename",
+    "promo": "Manage promotional file for MEGA imports",
+    "promoname": "Set promotional folder name",
     "savecredentials": "Save credentials for a managed account",
     "folders": "Browse MEGA folders and files",
     "newfolder": "Create a folder",
@@ -1403,7 +1449,7 @@ def attach_manager(app, renamer):
     app.add_handler(CallbackQueryHandler(route("on_job_settings"), pattern=r"^jobtoggle:(root|folders|files)$"))
     app.add_handler(CallbackQueryHandler(route("on_job_name_mode"), pattern=r"^jobname:toggle$"))
     app.add_handler(CallbackQueryHandler(route("on_credential_button"), pattern=r"^cred:(?:p:\d{1,6}|[vrd]:[0-9a-f]{32})$"))
-    app.add_handler(CallbackQueryHandler(route("on_inbox_button"), pattern=r"^ib:(?:p:\d{1,6}|[vruoaxdzy]:[0-9a-f]{32})$"))
+    app.add_handler(CallbackQueryHandler(route("on_inbox_button"), pattern=r"^ib:(?:p:\d{1,6}|[vruoaxdzyf]:[0-9a-f]{32})$"))
     app.add_handler(CallbackQueryHandler(
         route("on_button"),
         pattern=r"^(?:(?:accs|auto|fo|wp)$|(?:ua|rx|rc|o|s|i|sh|d|dx|m|mv|mc|r|n):)",

@@ -40,7 +40,15 @@ One Telegram bot for bulk renaming and for managing multiple MEGA accounts. The 
 <!-- coderabbit-ai-generated-section:v1:4469d33698481f8f348a05874cc73cc104d44e4ea23419ed0e463ee7f84c740e -->
 
 - Send `/manager` to open the account and folder menu. Add an account with `/addaccount email password [2fa]`, then use `/accounts` to select it.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:d0c03eb27f0749b768cbe16ccee4fcc552ad3318cb660ee23b6feaadb81da3f4 -->
+
 - Send or forward text, photos or files in your authorized private bot chat. The encrypted inbox is available through `/inbox`: open an item, rename it, download it, upload it to the selected MEGA account and folder, or enable auto-add for future items. Text is saved as a UTF-8 `.txt` file. Telegram hosted Bot API downloads are limited to 20 MB.
+- To add a promotional file to future MEGA link imports, open `/inbox`, select the saved item and tap **Promo file chunein**. The bot adds it to a `Promotional` folder inside each imported folder after rename. For an individual file link, the promotional folder is beside the imported file in the selected destination; the file's share link does not include the promotional folder. `/promoname name` changes the folder name; `/promo` shows the setting and `/promo off` disables it. Each approved user has their own setting.
+- If the imported destination already contains one matching promotional folder, the bot reuses it and adds the selected file. When several folders have that name, it stops and asks you to inspect the destination. If creation or upload is uncertain, it does not retry automatically; inspect the destination before trying the link again.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - `/inboxauto on` saves the current selected account and folder as the destination for future inbox items; `/inboxauto off` stops automatic uploads. A failed or interrupted upload has an uncertain outcome: inspect the MEGA folder before manually unlocking a retry. Existing MEGA link handling and Manager rename prompts take precedence over inbox text. Keep the MongoDB volume and original `SESSION_SECRET` to retain inbox data.
 
 <!-- /coderabbit-ai-generated:v1 -->
