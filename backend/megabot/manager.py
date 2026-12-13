@@ -17,6 +17,7 @@ from . import temporary_mail
 from . import promotion
 from .client import MegaClient, MegaError
 from .credentials import CredentialConflict, CredentialUnavailable, CredentialVault
+from .folder_queue import FolderQueue
 from .inbox import Inbox, valid_name
 from .names import new_name
 
@@ -54,6 +55,7 @@ HELP = (
     "🆕 /newjob ➥ naya account + folder copy aur rename\n"
     "🤖 /autocreate on|off ➥ har folder link par naya account\n"
     "⏹ /cancelauto ➥ current automatic job roko\n"
+    "📋 /queue ➥ saved folder jobs dekho\n"
     "⚙️ /jobsettings ➥ main folder, subfolders aur files ON/OFF\n"
     "🔐 /newaccount `email password` ➥ apne email se account banao\n"
     "✅ /verified ➥ email verify hone par process shuru karo\n"
@@ -153,6 +155,10 @@ class Manager:
         self.folder_job_timer = None
         self.auto_cancel = None
         self.auto_waiting = 0
+        self.queue_saving = 0
+        self.queue_run_id = uuid.uuid4().hex
+        self.queue_mutex = asyncio.Lock()
+        self.folder_queue = FolderQueue(self)
 
     @property
     def signup_after(self):
@@ -195,8 +201,12 @@ class Manager:
             if handler.__name__ == "cmd_cancelauto":
                 await handler(update, ctx)
                 return
+            if handler.__name__ == "cmd_queue" and not ctx.args:
+                await handler(update, ctx)
+                return
             queued = False
             queued_inbox = False
+            queue_ids = {}
             if self.lock.locked():
                 text = getattr(update.effective_message, "text", "") or ""
                 links = ms.LINK_RE.findall(text) if handler.__name__ == "on_text" else []
@@ -211,6 +221,35 @@ class Manager:
                 self.auto_waiting += 1
                 queued = True
             try:
+                if handler.__name__ == "on_text" and not queued_inbox and not self.folder_job:
+                    text = getattr(update.effective_message, "text", "") or ""
+                    state = await self.get_state()
+                    links = ms.LINK_RE.findall(text)
+                    folders = [(i, url) for i, url in enumerate(links) if ms.is_folder_link(url)]
+                    if folders and state.get("auto_create", False) and not state.get("inbox_rename_id"):
+                        async with self.queue_mutex:
+                            if self.renamer.updater.maintenance:
+                                await chat.send_message("⏳ Update chal raha hai. Thodi der baad try karein.")
+                                return
+                            self.queue_saving += 1
+                            try:
+                                if self.lock.locked():
+                                    batches = await self.folder_queue.items.distinct("batch", {"user_id": self.user_id, "state": "queued"})
+                                    if len(batches) >= 10:
+                                        await chat.send_message("Automatic folder queue is full. Send this link later.")
+                                        return
+                                queue_ids = await self.folder_queue.enqueue(update, folders)
+                            except Exception:
+                                await chat.send_message("Queue save confirm nahi hua. /queue check karein; link dobara bhejne se pehle status dekhein.")
+                                return
+                            finally:
+                                self.queue_saving -= 1
+                        ctx._folder_queue_ids = queue_ids
+                        interrupted = await self.folder_queue.has_interrupted(ignore_live=True)
+                        older = await self.folder_queue.items.find_one({"user_id": self.user_id, "state": "queued", "origin": {"$ne": self.queue_run_id}})
+                        if interrupted or older:
+                            await chat.send_message("Folder queue mein save hai. /queue se status dekhein aur pending jobs resume karein.")
+                            return
                 if queued:
                     await chat.send_message("Inbox message queued; current job ke baad save hoga." if queued_inbox else "Folder link queued; it will be processed after the current job.")
                 async with self.lock:
@@ -229,7 +268,7 @@ class Manager:
                         else:
                             await chat.send_message("⏳ Update chal raha hai. Thodi der baad try karein.")
                         return
-                    if queued and not queued_inbox and (not (await self.get_state()).get("auto_create", False) or self.folder_job):
+                    if queue_ids and (not (await self.get_state()).get("auto_create", False) or self.folder_job):
                         await chat.send_message("Queued folder was not processed because automatic mode stopped or another job started.")
                         return
                     # Reserve managed emails to avoid overlap with Renamer operations.
@@ -590,6 +629,81 @@ class Manager:
             await update.effective_chat.send_message("Cancellation requested. An in-flight request may finish first.")
         else:
             await update.effective_chat.send_message("No automatic job is running.")
+
+    async def cmd_queue(self, update, ctx):
+        chat = update.effective_chat
+        items = self.folder_queue.items
+        args = ctx.args
+        if not args:
+            rows = await items.find({"user_id": self.user_id, "state": {"$in": ["queued", "running", "uncertain"]}}).sort([("created_at", 1), ("index", 1)]).to_list(51)
+            if not rows:
+                await chat.send_message("📋 Folder queue khali hai.")
+                return
+            lines = ["📋 Saved folder queue:"]
+            for row in rows[:50]:
+                state = row["state"]
+                if state == "running" and (row.get("run_id") != self.queue_run_id or not self.lock.locked()):
+                    state = "uncertain"
+                lines.append(f"• {row['_id']} — {state} — {self.folder_queue.label(row)}")
+            if len(rows) > 50:
+                lines.append("Pehli 50 jobs dikh rahi hain; inke baad baaki dikhegi.")
+            lines.append("\nUncertain job ke account aur destination check karein; phir /queue resolve ID. Pending jobs ke liye /queue resume ya /queue discard ID.")
+            await chat.send_message("\n".join(lines))
+            return
+        if len(args) == 2 and args[0].lower() == "resolve":
+            result = await items.update_one({"_id": args[1], "user_id": self.user_id,
+                "state": {"$in": ["uncertain", "running"]}},
+                {"$set": {"state": "resolved"}, "$unset": {"url_enc": ""}})
+            await chat.send_message("Job resolved mark hui; woh dobara nahi chalegi. /queue resume se pending jobs shuru karein." if result.modified_count else "Uncertain job nahi mili. /queue check karein.")
+            return
+        if len(args) == 2 and args[0].lower() == "discard":
+            result = await items.update_one({"_id": args[1], "user_id": self.user_id, "state": "queued"},
+                {"$set": {"state": "discarded"}, "$unset": {"url_enc": ""}})
+            await chat.send_message("Pending job queue se hata di." if result.modified_count else "Pending job nahi mili. /queue check karein.")
+            return
+        if len(args) != 1 or args[0].lower() != "resume":
+            await chat.send_message("Use /queue, /queue resume, /queue discard ID, ya /queue resolve ID.")
+            return
+        if await self.folder_queue.has_interrupted():
+            await chat.send_message("Pichli job ka result uncertain hai. Account aur destination check karke /queue resolve ID bhejein.")
+            return
+        if not (await self.get_state()).get("auto_create", False):
+            await chat.send_message("Pehle /autocreate on karein; phir /queue resume bhejein.")
+            return
+        if self.folder_job:
+            await chat.send_message("Pehle current folder job finish ya cancel karein.")
+            return
+        rows = await items.find({"user_id": self.user_id, "state": "queued"}).sort([("created_at", 1), ("index", 1)]).to_list(1000)
+        if not rows:
+            await chat.send_message("Koi pending folder job nahi hai.")
+            return
+        for row in rows:
+            if not (await self.get_state()).get("auto_create", False):
+                break
+            if not await self.process_queued_folder(update, row["_id"]):
+                break
+
+    async def process_queued_folder(self, update, item_id):
+        scope = await self.job_settings()
+        prefix = (await self.renamer.user(update)).get("prefix")
+        if any(scope.values()) and not prefix:
+            await update.message.reply_text("Set a prefix with /prefix, or disable all rename options in /jobsettings.")
+            return False
+        keep_old = await self.keep_original_names()
+        try:
+            url = await self.folder_queue.claim(item_id)
+        except Exception:
+            await update.message.reply_text("Queue read ya claim confirm nahi hua. /queue check karein; job dobara shuru nahi hui.")
+            return False
+        if url is None:
+            await update.message.reply_text("Queue job available nahi hai ya pichla result uncertain hai. /queue check karein.")
+            return False
+        # If processing or the final database write is interrupted, the claim
+        # remains running and cannot be replayed automatically.
+        options = {} if keep_old else {"keep_old": False}
+        completed = bool(await self.auto_folder(update, url, prefix, scope, **options))
+        await self.folder_queue.finish(item_id, completed)
+        return completed
 
     async def _auto_wait(self, seconds):
         if self.auto_cancel.is_set():
@@ -1193,16 +1307,13 @@ class Manager:
             return
         if links:
             automatic = (await self.get_state()).get("auto_create", False)
-            for url in links:
+            queue_ids = getattr(ctx, "_folder_queue_ids", {})
+            for index, url in enumerate(links):
                 if automatic and ms.is_folder_link(url):
-                    scope = await self.job_settings()
-                    prefix = (await self.renamer.user(update)).get("prefix")
-                    if any(scope.values()) and not prefix:
-                        await update.message.reply_text("Set a prefix with /prefix, or disable all rename options in /jobsettings.")
-                        return
-                    keep_old = await self.keep_original_names()
-                    options = {} if keep_old else {"keep_old": False}
-                    if not await self.auto_folder(update, url, prefix, scope, **options):
+                    if index not in queue_ids:
+                        await update.message.reply_text("Auto-create setting badli hai. Folder link dobara bhejein.")
+                        break
+                    if not await self.process_queued_folder(update, queue_ids[index]):
                         break
                 elif not await self.save_link(update, url):
                     break
@@ -1398,6 +1509,7 @@ MANAGER_COMMANDS = {
     "newjob": "Create a new account and copy a folder",
     "autocreate": "Automatically create an account for each folder",
     "cancelauto": "Stop the current automatic job",
+    "queue": "View and resume saved folder jobs",
     "jobsettings": "Choose which items to rename",
     "verified": "Connect your verified new account",
     "resumejob": "Resume a waiting folder job",

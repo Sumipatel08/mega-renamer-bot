@@ -46,7 +46,7 @@ class UpdateCoordinator:
         if manager and manager not in managers:
             managers.append(manager)
         return (any(lock.locked() for lock in self.bot.locks.values()) or bool(self.bot.busy_accounts)
-                or any(m.lock.locked() or m.auto_waiting or m.pending_signup or m.folder_job for m in managers))
+                or any(m.lock.locked() or m.auto_waiting or getattr(m, "queue_saving", 0) or m.pending_signup or m.folder_job for m in managers))
 
     async def request(self, update, ctx):
         if not update.effective_chat or update.effective_chat.type != "private":

@@ -57,7 +57,19 @@ One Telegram bot for bulk renaming and for managing multiple MEGA accounts. The 
 
 <!-- coderabbit-ai-generated-section:v1:a3f3e9c0dec4bb2cabb47c476e14e12d14bdf15fe0c036d0786d3e8db7e55157 -->
 
-- Signup attempts are separated by at least two minutes and API errors stop processing rather than trigger a retry. Up to ten folder messages can wait in memory while a job runs; queued messages are lost if the bot restarts. A failure or cancellation switches automatic mode OFF and stops queued messages. Inspect the account and destination before enabling it again.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a6b8b341f8bdacf9e18631569ebd86c5addd11906434b483b580acf7a81b825d -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:7be0986588346e1c551b5f8bcddf2f8b3d07b3611c73f20219ef1547ea2e9a41 -->
+
+- Signup attempts are separated by at least two minutes per process; errors stop automatic processing. Up to ten folder messages can wait while a job runs. Folder links are encrypted and saved in MongoDB using `SESSION_SECRET`; retain the original volume and key. In private chat, `/queue` lists pending and uncertain jobs. After a restart, `/queue resume` starts only pending jobs; `/queue discard ID` removes a pending job. A started or failed job may have partially completed: inspect the account and destination, then use `/queue resolve ID` to mark it resolved without retrying it. A failure or cancellation switches automatic mode OFF; use `/autocreate on` before resuming pending jobs. Inbox messages waiting in memory and manual folder jobs are not part of this queue.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- /coderabbit-ai-generated:v1 -->
 <!-- coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated-section:v1:f9a1931715546a8f6ccb411e8e7ac579e5661da06215d02ea446dd8d07d9843d -->
@@ -301,7 +313,13 @@ The updater uses the existing Compose project and Mongo volume. It does not moun
 
 <!-- coderabbit-ai-generated-section:v1:f730fd6dc6bd0de54052082dc38172047a5de5c60a8b26c3aa372456b4e0735e -->
 
-Updates are refused while a MEGA operation, queued folder, signup, or folder job is active; new operations are temporarily rejected while an update is in progress.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:9f65e5facf452249f1e2a5f6493bcb3406882dd389fb80ed33979bec3987653e -->
+
+Updates are refused while a MEGA operation, actively waiting folder message, signup, or folder job is active; new operations are temporarily rejected while an update is in progress. Saved jobs that are paused after a restart or failure stay in MongoDB during an update.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 --> A restart loses in-memory state, so finish or cancel pending work first. <!-- coderabbit-ai-generated:v1 -->
 

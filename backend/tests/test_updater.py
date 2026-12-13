@@ -91,6 +91,17 @@ def test_pending_and_active_work_blocks_update(monkeypatch):
     asyncio.run(check())
 
 
+def test_updater_waits_for_queue_persistence():
+    bot, collection = make_bot()
+
+    async def check():
+        bot.manager = SimpleNamespace(lock=asyncio.Lock(), auto_waiting=0, queue_saving=1,
+                                      pending_signup=None, folder_job=None)
+        assert bot.updater.busy()
+        await bot.http.aclose()
+    asyncio.run(check())
+
+
 def test_simultaneous_requests_queue_once(monkeypatch):
     monkeypatch.setenv("MEGABOT_UPDATER_ENABLED", "true")
     bot, collection = make_bot()
