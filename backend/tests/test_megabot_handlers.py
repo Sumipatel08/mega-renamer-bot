@@ -282,6 +282,16 @@ async def do_login(b, uid=OWNER, args=("A@B.c", "secretpw")):
     return upd, sent
 
 
+async def confirm_rename(b, client, uid=OWNER):
+    from megabot.rename_review import RenameReview
+    doc = await b.store.db.rename_reviews.find_one({'user_id': uid, 'state': 'preview'})
+    assert doc is not None
+    event, ctx, sent, _ = mk_update(uid, cb_data=f"rp:c:{doc['_id']}")
+    with patch.object(RenameReview, 'resolve', new=AsyncMock(return_value=client)):
+        await b.on_rename_review(event, ctx)
+    return sent
+
+
 # ---------- login / session flow ----------
 class TestLoginSession:
     def test_login_saves_encrypted_session_no_password(self, fake_mega):
@@ -320,7 +330,10 @@ class TestLoginSession:
             assert len(fake_mega.instances) == 1
             c = fake_mega.instances[0]
             assert (c.sid, c.master_key, c.user_handle) == ("SID123", [1, 2, 3, 4], "UH1")
-            assert sent[0].edits[-1].startswith("✅ <b>Renamed 2 items</b>")
+            assert 'Rename preview' in sent[0].edits[-1]
+            assert fake_mega.renamed == []
+            result = await confirm_rename(b, c)
+            assert 'Rename: 2 complete' in result[-1].text
             assert {n.h: nn for n, nn in fake_mega.renamed} == {"f1": "@FreeDish1 [TG].mkv", "f2": "@FreeDish1 [TG].mp4"}
         run(body)
 
@@ -333,7 +346,7 @@ class TestLoginSession:
             upd, ctx, sent, _ = mk_update(OWNER, "/rename", ["a@B.C", "pw"])
             await b.rename(upd, ctx)
             assert fake_mega.login_calls == []
-            assert sent[0].edits[-1].startswith("✅")
+            assert 'Rename preview' in sent[0].edits[-1]
         run(body)
 
     def test_rename_with_other_email_logs_in_and_saves(self, fake_mega):
@@ -345,7 +358,7 @@ class TestLoginSession:
             await b.rename(upd, ctx)
             assert fake_mega.login_calls[-1] == ("other@x.y", "pw2", None)
             assert (await store.get_user(OWNER))["email"] == "other@x.y"
-            assert sent[0].edits[-1].startswith("✅")
+            assert 'Rename preview' in sent[0].edits[-1]
         run(body)
 
     def test_rename_with_args_no_session_logs_in_and_saves(self, fake_mega):
@@ -356,9 +369,10 @@ class TestLoginSession:
             await b.rename(upd, ctx)
             assert len(fake_mega.login_calls) == 1
             assert store.decode_session(await store.get_user(OWNER))["sid"] == "SID123"
+            assert 'Rename preview' in sent[0].edits[-1] and not fake_mega.renamed
+            await confirm_rename(b, fake_mega.instances[-1])
             names = {n.h: nn for n, nn in fake_mega.renamed}
             assert names["d1"] == P and names["d2"] == P and len(names) == 4
-            assert "Folder Rename: ✅ Enabled" in sent[0].edits[-1]
             assert (await store.stats())["renamed"] == 4
         run(body)
 
@@ -508,7 +522,7 @@ class TestRunRename:
             assert "already running" in s2[0].text
             fake_mega.login_gate.set()
             await t1
-            assert s1[0].edits[-1].startswith("✅")
+            assert 'Rename preview' in s1[0].edits[-1]
         run(body)
 
     def test_progress_edits(self, fake_mega):
@@ -518,10 +532,10 @@ class TestRunRename:
             fake_mega.progress = True
             upd, ctx, sent, _ = mk_update(OWNER, "/rename", ["a@b.c", "pw"])
             await b.rename(upd, ctx)
-            edits = sent[0].edits
-            assert any("Reading your cloud drive" in e for e in edits)
-            assert any("0/2 items" in e for e in edits)
-            assert any("50%" in e and "1/2 items" in e for e in edits)
+            assert 'Rename preview' in sent[0].edits[-1]
+            progress = await confirm_rename(b, fake_mega.instances[-1])
+            assert '0/2 items' in progress[0].text
+            assert any('1/2 items' in edit for edit in progress[0].edits)
         run(body)
 
 

@@ -180,8 +180,9 @@ def test_renameactive_uses_selected_session():
             await manager.set_state(active_account_id="selected")
             actual_sessions = []
 
-            async def rename(req, ctx, user, tg, *, get_client, expire_session):
+            async def rename(req, ctx, user, tg, *, get_client, expire_session, managed_account):
                 actual_sessions.append((await get_client()).sid)
+                assert managed_account['id'] == 'selected'
                 assert user["prefix"] == "New prefix"
                 await expire_session()
 

@@ -30,6 +30,7 @@ HELP = f"""☁️ <b>MEGA RENAMER</b>
 <b>1.</b> /login <code>email password [2fa]</code> (private chat)
 <b>2.</b> /prefix <code>@YourChannel [TG]</code>
 <b>3.</b> /rename
+↩️ /undo — pichla rename restore karein
 
 ⚙️ /settings  ·  📂 /folder  ·  🔁 /swap
 🆔 /id  ·  🚪 /logout
@@ -44,13 +45,14 @@ OWNER_HELP = f"""
 👑 <b>Owner controls</b>
 /auth <code>user_id</code> · /unauth <code>user_id</code>
 /users · /stats · /credentials
-/update · /updatestatus — host updater setup required"""
+/update · /updatestatus · /updatesetup"""
 
 GUIDE = f"""📘 <b>Quick guide</b>
 {LINE}
 🔐 <b>Login:</b> /login <code>email password [2fa]</code>
 🏷 <b>Prefix:</b> /prefix <code>@YourChannel [TG]</code>
-⚡ <b>Rename:</b> /rename
+⚡ <b>Rename:</b> /rename → preview confirm karein
+↩️ <b>Undo:</b> /undo → matching names restore karein
 
 Default mode mein purana filename replace hota hai aur extension rehta hai:
 <code>Movie.mkv</code> → <code>@YourChannel [TG].mkv</code>
@@ -145,6 +147,7 @@ class MegaRenamerBot:
         self.signup_after = 0
         self.signup_lock = asyncio.Lock()
         self.manager = None
+        self.managers = {}
         self.updater = UpdateCoordinator(self)
 
     async def send(self, update, text, **kw):
@@ -279,56 +282,18 @@ class MegaRenamerBot:
         tg = update.effective_user
         await self.run_rename(update, ctx, u, tg)
 
-    async def run_rename(self, update, ctx, u, tg, *, get_client=None, expire_session=None):
-        prefix, folders, swap = u["prefix"], bool(u.get("folders")), keep_old_names(u)
-        status = await self.send(update, "🔐 Connecting to MEGA…")
-        t0 = time.perf_counter()
-        last = [0.0]
+    async def run_rename(self, update, ctx, u, tg, *, get_client=None, expire_session=None, managed_account=None):
+        from .rename_review import RenameReview
+        await RenameReview(self).preview(update, ctx, u, get_client=get_client,
+                                         expire_session=expire_session, managed_account=managed_account)
 
-        async def progress(done, total):
-            if time.perf_counter() - last[0] < 1.2 or done >= total:
-                return
-            last[0] = time.perf_counter()
-            await self.safe_edit(status, f"⚡ <b>Renaming…</b>\n<code>{bar(done, total)}</code> {done * 100 // total}%\n{done}/{total} items")
+    async def undo_rename(self, update, ctx):
+        from .rename_review import RenameReview
+        await RenameReview(self).last_undo(update, ctx)
 
-        client = None
-        try:
-            client = await get_client() if get_client else await self.get_client(update, ctx, u)
-            if not client:
-                await self.safe_edit(status, "⏳ Too many failed logins. Wait a couple of minutes before trying again (this protects your MEGA account).")
-                return
-            await self.safe_edit(status, "📂 Reading your cloud drive…")
-            tree = await client.fetch_tree()
-            items = [(n, nn) for n in self.walk(tree, tree.root, folders) if (nn := new_name(n.name, prefix, swap, n.is_file))]
-            if items:
-                await self.safe_edit(status, f"⚡ <b>Renaming…</b>\n<code>{bar(0, len(items))}</code> 0%\n0/{len(items)} items")
-            ok, failed = await client.rename_many(items, on_progress=progress) if items else ([], 0)
-        except MegaError as e:
-            if e.code == -15 and (client or len(ctx.args) < 2):
-                if expire_session:
-                    await expire_session()
-                else:
-                    await self.store.logout(tg.id)
-                command = "/addaccount" if expire_session else "/login"
-                await self.safe_edit(status, f"❌ Your MEGA session expired. Log in again with {command} <code>email password [2fa]</code>")
-            else:
-                await self.safe_edit(status, f"❌ {html.escape(str(e))}. Stopped. Check your drive; some changes may already have been applied.")
-            await self.store.log("WARN", f"tg:{tg.id} rename failed ({e})")
-            return
-        except Exception as e:
-            log.exception("rename crashed")
-            await self.safe_edit(status, "❌ Unexpected error. Please try again.")
-            await self.store.log("ERROR", f"tg:{tg.id} rename crashed: {type(e).__name__}: {str(e)[:200]}")
-            return
-        dt = time.perf_counter() - t0
-        await self.store.add_job({
-            "tg_id": tg.id, "username": tg.username or tg.first_name, "mode": "swap" if swap else "replace", "args": prefix,
-            "folder": "/", "total": len(items), "ok": len(ok), "failed": failed, "duration": round(dt, 2),
-            "speed": round(len(ok) / dt, 1), "status": "done" if not failed else ("partial" if ok else "failed"),
-        })
-        await self.store.log("INFO" if not failed else "WARN", f"tg:{tg.id} renamed {len(ok)}/{len(items)} items in {dt:.2f}s")
-        head = f"✅ <b>Renamed {len(ok)} items</b>" + (f" · ❗{failed} failed" if failed else "") if items else "✅ <b>Nothing to rename — everything already matches.</b>"
-        await self.safe_edit(status, f"{head}\n\n{summary(u)}\n⏱️ {dt:.2f}s")
+    async def on_rename_review(self, update, ctx):
+        from .rename_review import RenameReview
+        await RenameReview(self).button(update, ctx)
 
     async def mega_login(self, tg_id, args):
         """Full login (rate-limited). Saves the session so MEGA sees a single login, not one per rename."""
@@ -485,11 +450,11 @@ class MegaRenamerBot:
 
 COMMANDS = [
     ("login", "Login to MEGA once"), ("prefix", "Set your prefix"), ("rename", "Rename everything"), ("logout", "Logout"), ("settings", "Settings panel"),
-    ("folder", "Toggle folder rename"), ("swap", "Toggle keep-old-name mode"), ("id", "Show your ID"), ("start", "Help"),
+    ("folder", "Toggle folder rename"), ("swap", "Toggle keep-old-name mode"), ("undo", "Undo the last direct rename"), ("id", "Show your ID"), ("start", "Help"),
 ] + list(MANAGER_COMMANDS.items())
 OWNER_COMMANDS = COMMANDS + [
     ("auth", "Authorize a user"), ("unauth", "Remove a user"), ("users", "List users"), ("stats", "Bot stats"),
-    ("update", "Update the deployment"), ("updatestatus", "Check the update"),
+    ("update", "Update the deployment"), ("updatestatus", "Check the update"), ("updatesetup", "Updater setup and diagnostics"),
 ]
 
 
@@ -499,10 +464,10 @@ def build_application(token, store, owner_id):
     open_cmds = {"start": bot.start, "help": bot.start, "id": bot.my_id}
     user_cmds = {
         "login": bot.login, "logout": bot.logout, "prefix": bot.prefix, "rename": bot.rename, "settings": bot.settings,
-        "folder": bot.toggle("folders", "📂 Folder Rename"), "swap": bot.toggle("swap", "🔁 Swap Mode"),
+        "folder": bot.toggle("folders", "📂 Folder Rename"), "swap": bot.toggle("swap", "🔁 Swap Mode"), "undo": bot.undo_rename,
     }
     owner_cmds = {"auth": bot.auth, "unauth": bot.unauth, "users": bot.users, "stats": bot.stats,
-                  "update": bot.updater.request, "updatestatus": bot.updater.status}
+                  "update": bot.updater.request, "updatestatus": bot.updater.status, "updatesetup": bot.updater.setup}
     for name, fn in open_cmds.items():
         app.add_handler(CommandHandler(name, fn))
     for name, fn in user_cmds.items():
@@ -511,6 +476,8 @@ def build_application(token, store, owner_id):
         app.add_handler(CommandHandler(name, bot.guard(fn, owner_only=True)))
     app.add_handler(CallbackQueryHandler(bot.on_home, pattern=r"^home:(overview|guide|settings)$"))
     app.add_handler(CallbackQueryHandler(bot.on_toggle, pattern=r"^toggle:(folders|swap)$"))
+    app.add_handler(CallbackQueryHandler(bot.updater.setup_callback, pattern=r"^upsetup:check$"))
+    app.add_handler(CallbackQueryHandler(bot.on_rename_review, pattern=r"^rp:(?:(?:p|q):[0-9a-f]{32}:\d{1,6}|[cxude]:[0-9a-f]{32})$"))
     app.add_handler(CallbackQueryHandler(bot.on_auth_button, pattern=r"^auth:\d+$"))
     attach_manager(app, bot)
     app.add_error_handler(bot.on_error)

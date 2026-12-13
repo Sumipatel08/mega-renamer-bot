@@ -25,18 +25,20 @@ def test_legacy_swap_preference_uses_only_prefix_until_user_changes_it():
         bot = MegaRenamerBot(store, OWNER)
         tree = Tree(root="drive")
         tree.add(Node("file", "drive", 0, "Movie.mkv", {"n": "Movie.mkv"}, [], []))
-        client = SimpleNamespace(fetch_tree=AsyncMock(return_value=tree), rename_many=AsyncMock(return_value=([], 0)))
+        client = SimpleNamespace(user_handle='u', fetch_tree=AsyncMock(return_value=tree), rename_many=AsyncMock(return_value=([], 0)))
         status = SimpleNamespace(edit_text=AsyncMock())
         bot.send = AsyncMock(return_value=status)
         req, ctx = update()
         req.effective_user.username = "test"
         try:
-            await store.update_user(OWNER, prefix="Channel", swap=True)
+            await store.update_user(OWNER, prefix="Channel", swap=True, email="synthetic@example.invalid")
             user = await store.get_user(OWNER)
             assert keep_old_names(user) is False
             await bot.run_rename(req, ctx, user, req.effective_user, get_client=AsyncMock(return_value=client))
-            assert client.rename_many.await_args.args[0][0][1] == "Channel.mkv"
-            assert (await store.db.rename_jobs.find_one({}))["mode"] == "replace"
+            from megabot.rename_review import RenameReview
+            doc = await store.db.rename_reviews.find_one({"user_id": OWNER})
+            assert (await RenameReview(bot).rows(doc))[0]['new'] == 'Channel.mkv'
+            client.rename_many.assert_not_awaited()
             await bot.toggle("swap", "Swap")(req, ctx)
             assert keep_old_names(await store.get_user(OWNER)) is True
             await bot.toggle("swap", "Swap")(req, ctx)

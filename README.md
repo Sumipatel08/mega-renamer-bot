@@ -142,8 +142,15 @@ You:  /login you@mail.com yourpassword      (only once)
 Bot:  ✅ Logged in. Session saved
 You:  /prefix @FreeDish1 [TG]
 Bot:  ✅ Prefix updated to: @FreeDish1 [TG]
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:115d68e9c3a9e1c9d4941b98ae7944d68ca8e7d970f54a64661f3541b888acb9 -->
+
 You:  /rename
+Bot:  🔎 Rename preview — choose Confirm
 Bot:  ⚡ Renaming… ▰▰▰▰▰▰▱▱▱▱▱▱ 50%   (live progress)
+
+<!-- /coderabbit-ai-generated:v1 -->
 Bot:  ✅ Renamed 235 items
       🔤 Prefix: @FreeDish1 [TG]
       📂 Folder Rename: 🚫 Disabled
@@ -152,17 +159,26 @@ Bot:  ✅ Renamed 235 items
 ```
 `Movie.Hindi.720p.mkv` ➜ `@FreeDish1 [TG].mkv`. The old name is removed and the extension is kept.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:2bc8a2d87cdac01ed1105fc045032fe393e27ab80906c6e755a428856c9cba5e -->
+
 ### User commands (authorized users only)
 | Command | Effect |
 |---|---|
 | `/prefix <text>` | Saves your prefix |
-| `/login email password [2fa]` | Logs in **once** and saves an encrypted session. The bot deletes your message right away. |
-| `/rename` | Renames every file in your Cloud Drive using the saved session, with no new login |
+| `/login email password [2fa]` | Logs in once and saves an encrypted session. The bot deletes your message right away. |
+| `/rename` | Shows a preview; changes start only after confirmation. |
+| `/undo` | Previews restoring the latest direct rename; confirmation restores only items still matching the renamed state. |
 | `/logout` | Closes the MEGA session and deletes it |
 | `/settings` | Settings panel with tap buttons |
 | `/folder` | Turns folder renaming on or off |
 | `/swap` | Keeps the old name after the prefix (`@FreeDish1 [TG] Movie.mkv`) |
 | `/id` | Shows your Telegram ID (works for everyone) |
+
+`/renameactive` also uses preview and undo. Automatic folder imports retain their existing automatic behavior and are not covered by `/undo`. A preview expires after 30 minutes. Preview and undo names are stored encrypted in MongoDB; keep the same volume and `SESSION_SECRET`. Earlier renames made before this feature cannot be undone. Undo skips items that were moved, renamed again, removed, or would conflict with another item. If an operation's result is uncertain, inspect MEGA before requesting undo; no writes are retried automatically.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### Owner commands (`OWNER_ID` in .env)
 | Command | Effect |
@@ -267,7 +283,13 @@ Stop the old bot processes before starting the combined bot with an existing tok
 
 ## Telegram updates
 
-The owner can update this checkout from the bot with `/update` and check progress with `/updatestatus` in their private chat. The host updater uses the current branch's `origin` tracking branch and only applies a fast-forward update. It refuses local tracked or untracked changes, a detached HEAD, an unavailable upstream, or diverged history. Configure non-interactive Git access on the server for private repositories.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:77f51b86a9149aa500e51be2dcea9a8df9c91fd4e67927cc447fa8fb63bc1667 -->
+
+The owner can use `/updatesetup` in their private chat for setup instructions and a worker heartbeat check, `/update` to update this checkout and `/updatestatus` to check progress. The bot cannot inspect the host branch directly; the wizard provides commands to check it on the server.
+
+<!-- /coderabbit-ai-generated:v1 --> The host updater uses the current branch's `origin` tracking branch and only applies a fast-forward update. It refuses local tracked or untracked changes, a detached HEAD, an unavailable upstream, or diverged history. Configure non-interactive Git access on the server for private repositories.
 
 One-time setup on a Linux server with a user-level systemd service:
 

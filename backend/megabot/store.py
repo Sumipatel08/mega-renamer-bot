@@ -27,6 +27,7 @@ class Store:
         await self.db.share_keys.create_index([("acc", 1), ("h", 1)], name="acc_h", unique=True)
         await self.db.rename_jobs.create_index([("created_at", -1)])
         await self.db.rename_jobs.create_index([("tg_id", 1), ("created_at", -1)])
+        await self.db.rename_reviews.create_index([("user_id", 1), ("action_at", -1)])
         await self.db.bot_logs.create_index([("ts", -1)])
         await self.db.telegram_inbox.create_index([("user_id", 1), ("created_at", -1)])
         await self.db.telegram_inbox.create_index(

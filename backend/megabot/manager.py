@@ -735,7 +735,7 @@ class Manager:
 
         await self.renamer.run_rename(
             update, ctx, u, update.effective_user,
-            get_client=selected_client, expire_session=lambda: self.expire_account(acc),
+            get_client=selected_client, expire_session=lambda: self.expire_account(acc), managed_account=acc,
         )
 
     async def credential_list(self, page=0):
