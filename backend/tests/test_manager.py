@@ -259,6 +259,7 @@ def test_save_public_folder_resolves_copy_and_never_retries(reply, expected):
             manager.account_client = AsyncMock(return_value=session)
             manager.refresh_storage = AsyncMock(return_value={"used": 0, "total": 1000})
             manager.get_state = AsyncMock(return_value={})
+            manager.set_state = AsyncMock()
             manager.get_share_link = AsyncMock(return_value="https://mega.nz/folder/PUBLIC02#synthetic")
             req, _ = update()
             result = await manager.save_link(req, url, account=acc)

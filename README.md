@@ -39,7 +39,23 @@ One Telegram bot for bulk renaming and for managing multiple MEGA accounts. The 
 
 <!-- coderabbit-ai-generated-section:v1:4469d33698481f8f348a05874cc73cc104d44e4ea23419ed0e463ee7f84c740e -->
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:dbe6706e02fad0bacaf5cb5f32317b5cc01dbc40cd4c7493b0a796bf8a578f98 -->
+
 - Send `/manager` to open the account and folder menu. Add an account with `/addaccount email password [2fa]`, then use `/accounts` to select it.
+
+### AI folder assistant
+
+The optional assistant understands written Hindi, Hinglish and English requests to list folders inside the latest successful MEGA folder import or rename one of those folders. Existing commands and buttons remain available. Each authorized user must opt in privately with `/assistant on`; `/assistant off` stops it and `/assistant cancel` clears an unfinished clarification. `/assistant` shows its status. It supports folder listing and single-folder rename only; other bot actions still use their existing controls.
+
+1. Set `OPENAI_API_KEY` in the server's `backend/.env`, optionally set `OPENAI_MODEL` (default `gpt-6.1-terra`), then recreate the Compose bot with `docker compose up -d`. The configured OpenAI account needs model access and usage can incur charges. Keep the key out of Telegram chats and source control.
+2. In the bot's private chat send `/assistant on`. Import a new MEGA folder link successfully; links imported before this version cannot be identified automatically.
+3. Write a request such as `Films folder ka naam Cinema kar do` or `last link ke folders dikhao`. If a folder or new name is unclear, the bot asks for it. Duplicate matches require an exact relative path. Pending clarifications expire after ten minutes. A clear single-folder rename runs without a separate confirmation and is not covered by `/undo`.
+
+When enabled, non-command plain-text messages are sent to OpenAI for interpretation, including text ultimately saved to `/inbox`; commands, MEGA links, media, account secrets and MEGA link keys are not deliberately included in the request. Avoid sending sensitive data as plain text. Ordinary text continues to be saved in `/inbox`; its existing auto-upload setting still applies. If AI is unavailable, no AI action is performed and the message is saved to the inbox. OpenAI receives `store: false`; its separate data-handling terms still apply. A failed or uncertain MEGA write is not retried automatically.
+
+<!-- /coderabbit-ai-generated:v1 -->
 <!-- coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated-section:v1:d0c03eb27f0749b768cbe16ccee4fcc552ad3318cb660ee23b6feaadb81da3f4 -->
