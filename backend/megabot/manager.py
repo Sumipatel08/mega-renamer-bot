@@ -1,6 +1,7 @@
 """Private account and file manager, adapted from Sumipatel08/Mega_handler."""
 import asyncio
 import html
+import logging
 import random
 import secrets
 import time
@@ -9,6 +10,7 @@ from datetime import datetime, timezone
 from functools import wraps
 
 from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as K, Update
+from telegram.error import TelegramError
 from telegram.ext import CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 from telegram.helpers import escape_markdown
 
@@ -20,6 +22,8 @@ from .credentials import CredentialConflict, CredentialUnavailable, CredentialVa
 from .folder_queue import FolderQueue
 from .inbox import Inbox, valid_name
 from .names import new_name
+
+log = logging.getLogger(__name__)
 
 
 def em(text):
@@ -373,7 +377,11 @@ class Manager:
         return st
 
     async def cmd_start(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-        await update.message.reply_photo(random.choice(WALLPAPERS), caption=HELP, parse_mode="Markdown", reply_markup=START_KB)
+        try:
+            await update.message.reply_photo(random.choice(WALLPAPERS), caption="☁️ " + sb("MEGA MANAGER BOT") + " ☁️")
+        except TelegramError as error:
+            log.warning("Manager image could not be sent: %s", type(error).__name__)
+        await update.message.reply_text(HELP, parse_mode="Markdown", reply_markup=START_KB)
 
     async def cmd_wallpaper(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_photo(random.choice(WALLPAPERS), caption="🖼 " + sb("Anime Wallpaper") + CREDIT)
