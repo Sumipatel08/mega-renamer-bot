@@ -49,11 +49,25 @@ One Telegram bot for bulk renaming and for managing multiple MEGA accounts. The 
 
 The optional assistant understands written Hindi, Hinglish and English requests to list folders inside the latest successful MEGA folder import or rename one of those folders. Existing commands and buttons remain available. Each authorized user must opt in privately with `/assistant on`; `/assistant off` stops it and `/assistant cancel` clears an unfinished clarification. `/assistant` shows its status. It supports folder listing and single-folder rename only; other bot actions still use their existing controls.
 
-1. Set `OPENAI_API_KEY` in the server's `backend/.env`, optionally set `OPENAI_MODEL` (default `gpt-6.1-terra`), then recreate the Compose bot with `docker compose up -d`. The configured OpenAI account needs model access and usage can incur charges. Keep the key out of Telegram chats and source control.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:79e4e0176089b590f01cd62f654523d189ba534f57dee140a2a147c2472ee746 -->
+
+1. Create a Gemini API key in [Google AI Studio](https://aistudio.google.com/apikey), choosing a **Free Tier** project without a linked billing account. Add `GEMINI_API_KEY` to the server's `backend/.env` and run `docker compose up -d` to recreate the bot. Gemini is the default provider and `GEMINI_MODEL` defaults to `gemini-3.8-flash`, which has a free tier subject to model, account, region and quota availability. The bot cannot verify your Google project's billing status; a paid project may incur charges. Check the [current pricing](https://ai.google.dev/gemini-api/docs/pricing) and your AI Studio billing tier. Never send the key in Telegram or commit it.
+
+   To use the previous OpenAI integration instead, explicitly set `ASSISTANT_PROVIDER=openai` and `OPENAI_API_KEY` (optional `OPENAI_MODEL`); OpenAI API usage may incur charges. Existing OpenAI keys are ignored by the new default. Each user must send `/assistant on` again after changing providers, so a previous opt-in never sends messages to a different provider.
+
+<!-- /coderabbit-ai-generated:v1 -->
 2. In the bot's private chat send `/assistant on`. Import a new MEGA folder link successfully; links imported before this version cannot be identified automatically.
 3. Write a request such as `Films folder ka naam Cinema kar do` or `last link ke folders dikhao`. If a folder or new name is unclear, the bot asks for it. Duplicate matches require an exact relative path. Pending clarifications expire after ten minutes. A clear single-folder rename runs without a separate confirmation and is not covered by `/undo`.
 
-When enabled, non-command plain-text messages are sent to OpenAI for interpretation, including text ultimately saved to `/inbox`; commands, MEGA links, media, account secrets and MEGA link keys are not deliberately included in the request. Avoid sending sensitive data as plain text. Ordinary text continues to be saved in `/inbox`; its existing auto-upload setting still applies. If AI is unavailable, no AI action is performed and the message is saved to the inbox. OpenAI receives `store: false`; its separate data-handling terms still apply. A failed or uncertain MEGA write is not retried automatically.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:d1282d7cbac7c808204a023510ec9b94314dd3d4b1e7a3655310565cb8d78d0c -->
+
+When enabled, non-command plain-text messages are sent to the selected AI provider, including text ultimately saved to `/inbox`; commands, recognized MEGA links, media and MEGA link keys are not deliberately included. Avoid sending passwords or other sensitive data as plain text. On Google's free tier, Google may use submitted content to improve its products; see [Google's pricing and terms](https://ai.google.dev/gemini-api/docs/pricing). For OpenAI, requests use `store: false` and OpenAI's separate data-handling terms apply. Ordinary text continues to be saved in `/inbox`; its existing auto-upload setting still applies. If quota is exhausted or AI is unavailable, no AI action is performed and the message is saved to the inbox. A failed or uncertain MEGA write is not retried automatically.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 <!-- coderabbit-ai-generated:v1 -->

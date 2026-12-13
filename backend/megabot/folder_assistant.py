@@ -34,7 +34,9 @@ SCHEMA = {
 
 
 class AssistantUnavailable(Exception):
-    pass
+    def __init__(self, reason="unavailable"):
+        self.reason = reason
+        super().__init__(reason)
 
 
 def supplied_name(value, sources):
@@ -57,31 +59,67 @@ class FolderAssistant:
         self.manager = manager
 
     @staticmethod
-    def configured():
-        return bool(os.environ.get("OPENAI_API_KEY", "").strip())
+    def provider():
+        value = os.environ.get("ASSISTANT_PROVIDER", "gemini").strip().lower()
+        return value if value in ("gemini", "openai") else None
+
+    @classmethod
+    def key_name(cls):
+        return {"gemini": "GEMINI_API_KEY", "openai": "OPENAI_API_KEY"}.get(cls.provider())
+
+    @classmethod
+    def configured(cls):
+        key = cls.key_name()
+        return bool(key and os.environ.get(key, "").strip())
+
+    @classmethod
+    def enabled(cls, state):
+        # An opt-in for another provider does not authorize sending text here.
+        return bool(state.get("assistant_enabled") and state.get("assistant_provider") == cls.provider() and cls.provider())
 
     async def interpret(self, text, pending):
-        key = os.environ.get("OPENAI_API_KEY", "").strip()
-        model = os.environ.get("OPENAI_MODEL", "gpt-6.1-terra").strip()
-        base = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-        payload = {
-            "model": model, "store": False, "max_output_tokens": 1024,
-            "input": [{"role": "system", "content": SYSTEM},
-                      {"role": "user", "content": json.dumps({"message": text, "pending": pending}, ensure_ascii=False)}],
-            "text": {"format": {"type": "json_schema", "name": "folder_intent", "strict": True, "schema": SCHEMA}},
-        }
-        if model == "gpt-6.1-terra":
-            payload["reasoning"] = {"effort": "none"}
+        provider = self.provider()
+        if not self.configured():
+            raise AssistantUnavailable
+        key = os.environ[self.key_name()].strip()
+        user_text = json.dumps({"message": text, "pending": pending}, ensure_ascii=False)
+        if provider == "gemini":
+            model = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip()
+            base = os.environ.get("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+            url = f"{base}/models/{model}:generateContent"
+            headers = {"x-goog-api-key": key}
+            config = {"responseMimeType": "application/json", "responseJsonSchema": SCHEMA, "maxOutputTokens": 2048}
+            if model == "gemini-3.8-flash":
+                config["thinkingConfig"] = {"thinkingLevel": "LOW"}
+            payload = {"systemInstruction": {"parts": [{"text": SYSTEM}]},
+                       "contents": [{"role": "user", "parts": [{"text": user_text}]}], "generationConfig": config}
+        else:
+            model = os.environ.get("OPENAI_MODEL", "gpt-6.1-terra").strip()
+            base = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+            url = base + "/responses"
+            headers = {"Authorization": "Bearer " + key}
+            payload = {"model": model, "store": False, "max_output_tokens": 1024,
+                       "input": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user_text}],
+                       "text": {"format": {"type": "json_schema", "name": "folder_intent", "strict": True, "schema": SCHEMA}}}
+            if model == "gpt-6.1-terra":
+                payload["reasoning"] = {"effort": "none"}
         try:
             response = await self.manager.renamer.http.post(
-                base + "/responses", headers={"Authorization": "Bearer " + key}, json=payload, timeout=20,
+                url, headers=headers, json=payload, timeout=20,
             )
             response.raise_for_status()
             data = response.json()
-            if data.get("status") != "completed":
-                raise ValueError("Incomplete response")
-            outputs = [part["text"] for item in data.get("output", []) if item.get("type") == "message"
-                       for part in item.get("content", []) if part.get("type") == "output_text" and isinstance(part.get("text"), str)]
+            if provider == "gemini":
+                candidates = data.get("candidates", [])
+                if len(candidates) != 1 or candidates[0].get("finishReason") != "STOP":
+                    raise ValueError("Incomplete response")
+                outputs = [part["text"] for part in candidates[0].get("content", {}).get("parts", [])
+                           if isinstance(part.get("text"), str) and not part.get("thought")]
+            else:
+                if data.get("status") != "completed":
+                    raise ValueError("Incomplete response")
+                outputs = [part["text"] for item in data.get("output", []) if item.get("type") == "message"
+                           for part in item.get("content", []) if part.get("type") == "output_text" and isinstance(part.get("text"), str)]
             if len(outputs) != 1:
                 raise ValueError("Missing output")
             result = json.loads(outputs[0])
@@ -100,6 +138,10 @@ class FolderAssistant:
                 elif value is not None:
                     result[field] = value.strip()
             return result
+        except httpx.HTTPStatusError as exc:
+            code = exc.response.status_code
+            reason = "quota" if code == 429 else "access" if code in (401, 403) else "unavailable"
+            raise AssistantUnavailable(reason) from exc
         except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError) as exc:
             raise AssistantUnavailable from exc
 
@@ -119,7 +161,7 @@ class FolderAssistant:
         await self.manager.set_state(assistant_pending=encrypted)
 
     async def handle(self, update, state):
-        if not state.get("assistant_enabled") or not self.configured():
+        if not self.enabled(state) or not self.configured():
             return False
         chat = update.message
         last = state.get("last_import")
@@ -128,8 +170,9 @@ class FolderAssistant:
         previous = {"target": pending.get("target"), "new_name": pending.get("new_name")} if pending else None
         try:
             result = await self.interpret(chat.text, previous)
-        except AssistantUnavailable:
-            await chat.reply_text("AI connect nahi hua; koi folder action nahi hua. Message /inbox mein save kar raha hoon.")
+        except AssistantUnavailable as error:
+            reason = {"quota": "AI ki quota ya rate limit aa gayi.", "access": "AI key ya model access check karein."}.get(error.reason, "AI connect nahi hua.")
+            await chat.reply_text(f"{reason} Koi folder action nahi hua. Message /inbox mein save kar raha hoon.")
             return False
         if result["intent"] == "other":
             return False

@@ -257,7 +257,7 @@ class Manager:
                             await chat.send_message("Folder queue mein save hai. /queue se status dekhein aur pending jobs resume karein.")
                             return
                 if queued:
-                    if queued_inbox and handler.__name__ == "on_text" and state.get("assistant_enabled") and FolderAssistant.configured():
+                    if queued_inbox and handler.__name__ == "on_text" and FolderAssistant.enabled(state) and FolderAssistant.configured():
                         await chat.send_message("Message queued; current job ke baad process hoga.")
                     else:
                         await chat.send_message("Inbox message queued; current job ke baad save hoga." if queued_inbox else "Folder link queued; it will be processed after the current job.")
@@ -1147,14 +1147,24 @@ class Manager:
             return
         if action == "on":
             if not FolderAssistant.configured():
-                await update.message.reply_text("AI setup nahi hai. Server owner OPENAI_API_KEY configure karke bot restart karein.")
+                setting = FolderAssistant.key_name() or "ASSISTANT_PROVIDER"
+                await update.message.reply_text(f"AI setup nahi hai. Server owner {setting} configure karke bot restart karein.")
                 return
-            await self.set_state(assistant_enabled=True, assistant_pending=None)
-            await update.message.reply_text("AI assistant ON. Plain text messages OpenAI ko bheje jayenge; links aur commands nahi. Last imported folder ke folders list ya rename karne ko boliye.")
+            provider = FolderAssistant.provider()
+            await self.set_state(assistant_enabled=True, assistant_provider=provider, assistant_pending=None)
+            if provider == "gemini":
+                note = "Google free tier content apne products improve karne ke liye use kar sakta hai."
+                label = "Google Gemini"
+            else:
+                note = "OpenAI API usage par charges lag sakte hain."
+                label = "OpenAI"
+            await update.message.reply_text(f"AI assistant ON ({label}). Plain text messages {label} ko bheje jayenge; links aur commands nahi. {note} Last imported folder ke folders list ya rename karne ko boliye.")
             return
         state = await self.get_state()
-        status = "ON" if state.get("assistant_enabled") and FolderAssistant.configured() else "OFF"
-        await update.message.reply_text(f"AI folder assistant {status}. /assistant on se shuru karein; /assistant off se band. Sirf last imported MEGA folder ke andar list aur rename supported hain.")
+        status = "ON" if FolderAssistant.enabled(state) and FolderAssistant.configured() else "OFF"
+        label = {"gemini": "Google Gemini", "openai": "OpenAI"}.get(FolderAssistant.provider(), "unknown provider")
+        note = " Google free tier content apne products improve karne ke liye use kar sakta hai." if FolderAssistant.provider() == "gemini" else ""
+        await update.message.reply_text(f"AI folder assistant {status} ({label}). /assistant on se shuru karein; plain text {label} ko bheja jayega.{note} /assistant off se band. Sirf last imported MEGA folder ke andar list aur rename supported hain.")
 
     async def pick_account_for(self):
         s = await self.get_state()
