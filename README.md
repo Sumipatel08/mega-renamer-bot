@@ -45,9 +45,15 @@ One Telegram bot for bulk renaming and for managing multiple MEGA accounts. The 
 
 - Send `/manager` to open the account and folder menu. Add an account with `/addaccount email password [2fa]`, then use `/accounts` to select it.
 
-### AI folder assistant
+<!-- coderabbit-ai-generated:v1 -->
 
-The optional assistant understands written Hindi, Hinglish and English requests to list folders inside the latest successful MEGA folder import or rename one of those folders. Existing commands and buttons remain available. Each authorized user must opt in privately with `/assistant on`; `/assistant off` stops it and `/assistant cancel` clears an unfinished clarification. `/assistant` shows its status. It supports folder listing and single-folder rename only; other bot actions still use their existing controls.
+<!-- coderabbit-ai-generated-section:v1:a7ff6f388c0a525fde2da47da6428d8388c6ad670878ed2e895408aaa561ae63 -->
+
+### Optional AI assistant
+
+The optional assistant interprets written Hindi, Hinglish and English requests for existing bot actions, including accounts, folders, files, inbox, promo, settings, jobs and owner controls. Existing commands and buttons remain available whether AI is on or off. Each authorized user opts in privately with `/assistant on`; `/assistant off` stops AI and `/assistant cancel` clears an unfinished clarification. `/assistant` shows its status. The same private-chat and owner-only permissions apply to AI actions. Login and credential entry use the existing private commands; do not send passwords or API keys as plain text.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated:v1 -->
 
@@ -58,14 +64,27 @@ The optional assistant understands written Hindi, Hinglish and English requests 
    To use the previous OpenAI integration instead, explicitly set `ASSISTANT_PROVIDER=openai` and `OPENAI_API_KEY` (optional `OPENAI_MODEL`); OpenAI API usage may incur charges. Existing OpenAI keys are ignored by the new default. Each user must send `/assistant on` again after changing providers, so a previous opt-in never sends messages to a different provider.
 
 <!-- /coderabbit-ai-generated:v1 -->
-2. In the bot's private chat send `/assistant on`. Import a new MEGA folder link successfully; links imported before this version cannot be identified automatically.
-3. Write a request such as `Films folder ka naam Cinema kar do` or `last link ke folders dikhao`. If a folder or new name is unclear, the bot asks for it. Duplicate matches require an exact relative path. Pending clarifications expire after ten minutes. A clear single-folder rename runs without a separate confirmation and is not covered by `/undo`.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:0ed05d6c58eea23f6d77c3429ea764e1e5c7d739262f76e41d6a750c8616d706 -->
+
+2. In the bot's private chat send `/assistant on`. For last-link requests, import a new MEGA folder link successfully; older imports made before the original assistant version cannot be identified automatically.
+3. Write a request such as `auto-create on karo`, `accounts dikhao`, `Films folder ka naam Cinema kar do`, or `last link ke folders dikhao`. Generic file and folder actions use the selected active account; requests specifically about the last link use that imported folder. Exact names or relative paths may be needed, especially when items have duplicate names. Last-link rename clarifications expire after ten minutes. A clear single-item rename runs without a separate confirmation and is not covered by `/undo`.
+4. Bulk `/rename` and `/undo` retain their preview and confirmation; deleting files, inbox items or accounts retains the existing confirmation. Press a button, or reply directly to the bot's confirmation message with `haan` or `nahi` while AI is on. If a name, action or permission is unclear, no automatic action is guaranteed; use the existing commands or buttons.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated-section:v1:d1282d7cbac7c808204a023510ec9b94314dd3d4b1e7a3655310565cb8d78d0c -->
 
-When enabled, non-command plain-text messages are sent to the selected AI provider, including text ultimately saved to `/inbox`; commands, recognized MEGA links, media and MEGA link keys are not deliberately included. Avoid sending passwords or other sensitive data as plain text. On Google's free tier, Google may use submitted content to improve its products; see [Google's pricing and terms](https://ai.google.dev/gemini-api/docs/pricing). For OpenAI, requests use `store: false` and OpenAI's separate data-handling terms apply. Ordinary text continues to be saved in `/inbox`; its existing auto-upload setting still applies. If quota is exhausted or AI is unavailable, no AI action is performed and the message is saved to the inbox. A failed or uncertain MEGA write is not retried automatically.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:fac0f62c5cf76da677fe5e2339ec8f8cae8d2091f4c5d1512802c920d4b94bae -->
+
+When enabled, non-command plain-text messages are sent to the selected AI provider, including text ultimately saved to `/inbox`; commands, recognized MEGA links and media are handled separately. Common email, password, OTP and token patterns are intercepted locally, but this filter cannot identify every secret. Never send passwords, API keys or other sensitive data as plain text; use the existing private commands.
+
+<!-- /coderabbit-ai-generated:v1 --> On Google's free tier, Google may use submitted content to improve its products; see [Google's pricing and terms](https://ai.google.dev/gemini-api/docs/pricing). For OpenAI, requests use `store: false` and OpenAI's separate data-handling terms apply. Ordinary text continues to be saved in `/inbox`; its existing auto-upload setting still applies. If quota is exhausted or AI is unavailable, no AI action is performed and the message is saved to the inbox. A failed or uncertain MEGA write is not retried automatically.
 
 <!-- /coderabbit-ai-generated:v1 -->
 
