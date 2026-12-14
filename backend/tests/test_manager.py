@@ -493,6 +493,59 @@ def test_folder_job_stops_before_share_on_partial_rename():
     run(check)
 
 
+@pytest.mark.parametrize("eventually_visible", [True, False])
+def test_automatic_import_waits_for_complete_tree_before_renaming(eventually_visible):
+    from megabot.client import Node, Tree
+
+    async def check():
+        bot = MegaRenamerBot(SimpleNamespace(db=object()), OWNER)
+        manager = Manager(bot)
+        acc = {"id": "new", "email": "new@example.invalid", "label": "New account"}
+        partial = Tree(root="drive")
+        partial.add(Node("copy", "drive", 1, "Movie", {"n": "Movie"}, [], []))
+        complete = Tree(root="drive")
+        complete.add(Node("copy", "drive", 1, "Movie", {"n": "Movie"}, [], []))
+        complete.add(Node("file", "copy", 0, "Film.mkv", {"n": "Film.mkv"}, [], []))
+        complete.add(Node("unrelated", "drive", 0, "Other.mkv", {"n": "Other.mkv"}, [], []))
+        client = SimpleNamespace(
+            fetch_tree=AsyncMock(side_effect=[Tree(root="drive"), partial, complete if eventually_visible else partial, partial]),
+            rename_many=AsyncMock(side_effect=lambda items, **kwargs: (items, 0)),
+        )
+        req, _ = update()
+        cancelled = asyncio.Event()
+        payload = [{"h": "source", "t": 1, "name": "Movie"}, {"h": "original", "p": "source", "t": 0, "s": 10}]
+        try:
+            with patch.object(manager, "run", new=AsyncMock(side_effect=[payload, "copy"])) as op, \
+                    patch.object(manager, "set_state", new=AsyncMock()), \
+                    patch.object(manager, "get_state", new=AsyncMock(return_value={})), \
+                    patch.object(manager, "account_client", new=AsyncMock(return_value=client)), \
+                    patch.object(manager, "refresh_storage", new=AsyncMock(return_value={"used": 0, "total": 1000})), \
+                    patch.object(manager, "get_share_link", new=AsyncMock(return_value="https://mega.nz/folder/new#share")) as share, \
+                    patch("megabot.promotion.prepare", new=AsyncMock(return_value=None)):
+                result = await manager.save_link(
+                    req, "https://mega.nz/folder/ABCDEFGH#key", account=acc,
+                    job_prefix="Channel", job_scope="all", cancelled=cancelled, job_keep_old=False,
+                )
+            assert op.await_count == 2  # One source read and one copy.
+            if eventually_visible:
+                assert result is True
+                assert client.fetch_tree.await_count == 3
+                client.rename_many.assert_awaited_once()
+                assert [(node.h, name) for node, name in client.rename_many.call_args.args[0]] == [
+                    ("file", "Channel.mkv"), ("copy", "Channel"),
+                ]
+                share.assert_awaited_once_with(acc, "copy", expected_count=2)
+            else:
+                assert result is False
+                assert client.fetch_tree.await_count == 4
+                client.rename_many.assert_not_awaited()
+                share.assert_not_awaited()
+        finally:
+            await bot.http.aclose()
+
+    asyncio.run(check())
+
+
 def test_signup_key_setup_uses_existing_keys_without_writing():
     async def flow():
         client = SimpleNamespace(request=AsyncMock(return_value=[{"pubk": "existing"}]))

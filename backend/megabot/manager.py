@@ -1264,16 +1264,29 @@ class Manager:
                 return False
             if is_job and any(flags.values()):
                 client = await self.account_client(acc)
-                tree = await client.fetch_tree()
-                check_cancelled()
-                if new_h not in tree.nodes:
-                    await msg.edit_text("Folder was copied, but it could not be read for renaming. Check the destination.")
-                    return False
-                all_nodes = list(self.renamer.walk(tree, new_h, True)) + [tree.nodes[new_h]]
-                if len(all_nodes) != expected_count:
+                # A successful copy can become visible before all of its nodes.
+                # Poll only the listing; never replay the copy or a rename write.
+                for delay in (0, 0.5, 1, 2):
+                    check_cancelled()
+                    if delay and cancelled:
+                        try:
+                            await asyncio.wait_for(cancelled.wait(), timeout=delay)
+                        except asyncio.TimeoutError:
+                            pass
+                    elif delay:
+                        await asyncio.sleep(delay)
+                    check_cancelled()
+                    tree = await client.fetch_tree()
+                    check_cancelled()
+                    root = tree.nodes.get(new_h)
+                    if root is not None and not root.is_file:
+                        all_nodes = list(self.renamer.walk(tree, new_h, True)) + [root]
+                        if len(all_nodes) == expected_count:
+                            break
+                else:
                     await msg.edit_text(
-                        "Folder was copied, but the imported tree is incomplete or unreadable. "
-                        "Check the destination before continuing."
+                        "Folder copy ho gaya, lekin MEGA ne poori listing nahi di. Rename shuru nahi hua. "
+                        "Naye account mein folder check karein; wahi link dobara bhejne se duplicate copy ban sakti hai."
                     )
                     return False
                 nodes = [node for node in all_nodes if (
@@ -1293,6 +1306,8 @@ class Manager:
                     await msg.edit_text(f"Folder copied; {len(ok)} renamed, {failed} failed. Check the destination.")
                     return False
                 extra += f"\nRenamed: {len(ok)}"
+            elif is_job:
+                extra += "\nRename skip hua: /jobsettings mein sab rename options OFF hain."
             prefix = (await self.get_state()).get("prefix")
             if not is_job and is_folder and new_h and prefix:
                 renamed = self.import_name(prefix, li["name"], False, await self.keep_original_names())
