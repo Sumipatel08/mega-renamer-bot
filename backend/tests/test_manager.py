@@ -496,21 +496,37 @@ def test_folder_job_stops_before_share_on_partial_rename():
 @pytest.mark.parametrize("eventually_visible", [True, False])
 def test_automatic_import_waits_for_complete_tree_before_renaming(eventually_visible):
     from megabot.client import Node, Tree
+    from megabot.crypto import b64url_decode, decrypt_attr
 
     async def check():
         bot = MegaRenamerBot(SimpleNamespace(db=object()), OWNER)
         manager = Manager(bot)
         acc = {"id": "new", "email": "new@example.invalid", "label": "New account"}
         partial = Tree(root="drive")
-        partial.add(Node("copy", "drive", 1, "Movie", {"n": "Movie"}, [], []))
+        partial.add(Node("copy", "drive", 1, "Movie", {"n": "Movie"}, [1] * 4, [1] * 4))
         complete = Tree(root="drive")
-        complete.add(Node("copy", "drive", 1, "Movie", {"n": "Movie"}, [], []))
-        complete.add(Node("file", "copy", 0, "Film.mkv", {"n": "Film.mkv"}, [], []))
+        complete.add(Node("copy", "drive", 1, "Movie", {"n": "Movie"}, [1] * 4, [1] * 4))
+        complete.add(Node("file", "copy", 0, "Film.mkv", {"n": "Film.mkv", "c": "fingerprint"}, [2] * 8, [0] * 4))
         complete.add(Node("unrelated", "drive", 0, "Other.mkv", {"n": "Other.mkv"}, [], []))
-        client = SimpleNamespace(
-            fetch_tree=AsyncMock(side_effect=[Tree(root="drive"), partial, complete if eventually_visible else partial, partial]),
-            rename_many=AsyncMock(side_effect=lambda items, **kwargs: (items, 0)),
-        )
+        writes = []
+
+        def mega(request):
+            commands = json.loads(request.content)
+            writes.append(commands)
+            results = []
+            for cmd in commands:
+                if cmd["a"] != "a" or "at" not in cmd or "key" in cmd:
+                    results.append(-2)
+                    continue
+                node = complete.nodes[cmd["n"]]
+                attrs = decrypt_attr(b64url_decode(cmd["at"]), node.k4)
+                assert attrs == dict(node.attrs, n={"copy": "Channel", "file": "Channel.mkv"}[node.h])
+                results.append(0)
+            return httpx.Response(200, json=results)
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(mega))
+        client = MegaClient(http, sid="synthetic", master_key=[3] * 4)
+        client.fetch_tree = AsyncMock(side_effect=[Tree(root="drive"), partial, complete if eventually_visible else partial, partial])
         req, _ = update()
         cancelled = asyncio.Event()
         payload = [{"h": "source", "t": 1, "name": "Movie"}, {"h": "original", "p": "source", "t": 0, "s": 10}]
@@ -530,17 +546,16 @@ def test_automatic_import_waits_for_complete_tree_before_renaming(eventually_vis
             if eventually_visible:
                 assert result is True
                 assert client.fetch_tree.await_count == 3
-                client.rename_many.assert_awaited_once()
-                assert [(node.h, name) for node, name in client.rename_many.call_args.args[0]] == [
-                    ("file", "Channel.mkv"), ("copy", "Channel"),
-                ]
+                assert [[cmd["n"] for cmd in batch] for batch in writes] == [["file", "copy"]]
                 share.assert_awaited_once_with(acc, "copy", expected_count=2)
+                assert "<b>Channel</b>" in req.message.reply_text.return_value.edit_text.call_args.args[0]
             else:
                 assert result is False
                 assert client.fetch_tree.await_count == 4
-                client.rename_many.assert_not_awaited()
+                assert not writes
                 share.assert_not_awaited()
         finally:
+            await http.aclose()
             await bot.http.aclose()
 
     asyncio.run(check())

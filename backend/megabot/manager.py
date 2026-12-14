@@ -1294,17 +1294,25 @@ class Manager:
                 )]
                 items = [(node, renamed) for node in nodes
                          if (renamed := self.import_name(job_prefix, node.name, node.is_file, job_keep_old)) != node.name]
-                if items:
-                    if cancelled:
-                        ok, failed = await client.rename_many(items, cancel_event=cancelled)
+                try:
+                    if items:
+                        if cancelled:
+                            ok, failed = await client.rename_many(items, cancel_event=cancelled)
+                        else:
+                            ok, failed = await client.rename_many(items)
                     else:
-                        ok, failed = await client.rename_many(items)
-                else:
-                    ok, failed = [], 0
+                        ok, failed = [], 0
+                except MegaError as error:
+                    await msg.edit_text(
+                        f"Folder copy ho gaya, lekin rename confirm nahi hua (MEGA {error.code}: {describe(error)}). "
+                        "Naye account mein folder check karein; job automatically repeat nahi hogi."
+                    )
+                    return False
                 check_cancelled()
                 if failed:
                     await msg.edit_text(f"Folder copied; {len(ok)} renamed, {failed} failed. Check the destination.")
                     return False
+                li["name"] = next((name for node, name in ok if node.h == new_h), root.name)
                 extra += f"\nRenamed: {len(ok)}"
             elif is_job:
                 extra += "\nRename skip hua: /jobsettings mein sab rename options OFF hain."
