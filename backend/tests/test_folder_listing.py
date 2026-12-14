@@ -31,13 +31,15 @@ def raw_node(handle, parent, kind, name, *, size=0, key_missing=False):
     return row
 
 
-def test_folder_inventory_aggregates_nested_sizes_and_excludes_trash():
+def test_folder_inventory_shows_only_main_folders_and_includes_nested_sizes():
     async def check():
         nodes = [
             {"h": "drive", "t": 2}, {"h": "trash", "t": 4},
             raw_node("a", "drive", 1, "Movies & <TV>"),
             raw_node("b", "a", 1, "हिंदी ❤️"),
             raw_node("empty", "a", 1, "Empty"),
+            raw_node("top-empty", "drive", 1, "Series"),
+            raw_node("slash", "drive", 1, "Title/One"),
             raw_node("f1", "a", 0, "one.mkv", size=GIB),
             raw_node("f2", "b", 0, "two.mkv", size=GIB * 2),
             raw_node("rootfile", "drive", 0, "root.bin", size=GIB * 9),
@@ -50,8 +52,7 @@ def test_folder_inventory_aggregates_nested_sizes_and_excludes_trash():
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
             client = MegaClient(http, "sid", [1, 2, 3, 4], "owner")
             rows = dict(await list_folders(client))
-        assert rows == {"/Movies & <TV>": GIB * 3, "/Movies & <TV>/हिंदी ❤️": GIB * 2,
-                        "/Movies & <TV>/Empty": 0}
+        assert rows == {"/Movies & <TV>": GIB * 3, "/Series": 0, "/Title/One": 0}
         assert requests == [[{"a": "f", "c": 1, "r": 1}]]
     asyncio.run(check())
 

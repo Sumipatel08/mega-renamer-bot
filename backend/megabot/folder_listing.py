@@ -37,7 +37,8 @@ async def list_folders(client):
         if ready:
             size = sum(totals[child["h"]] for child in children[handle])
             totals[handle] = size
-            rows.append((parent_path, size))
+            if node["p"] == roots[0]:
+                rows.append((parent_path, size))
             continue
         if handle in seen:
             raise FolderListError("Invalid folder tree")

@@ -68,7 +68,7 @@ HELP = (
     "🔑 /addaccount `email password`\n   ➥ pehle se bana account jodo\n"
     "👥 /accounts ➥ accounts, khali jagah, switch\n"
     "📂 /folders ➥ kholo, rename, move, delete, share\n"
-    "📊 /allfolders ➥ sabhi folders aur size\n"
+    "📊 /allfolders ➥ main folders aur size\n"
     "➕ /newfolder `naam` ➥ naya folder\n"
     "🔁 /auto ➥ auto switch ON/OFF\n"
     "🔎 /search `naam` ➥ saare accounts mein dhoondo\n"
@@ -1095,7 +1095,7 @@ class Manager:
         if not accounts:
             await send("Koi MEGA account nahi juda. /addaccount se account jodein.")
             return
-        await send("📂 Sabhi accounts ke folders aur size check ho rahe hain…")
+        await send("📂 Sabhi accounts ke main folders aur size check ho rahe hain…")
         for account in accounts:
             label = str(account.get("label") or "Account")[:120]
             header = f"👤 <b>{html.escape(label)}</b>"
@@ -1110,7 +1110,7 @@ class Manager:
                 continue
             lines = [header]
             if not folders:
-                lines.append("Is account ke Cloud Drive mein koi folder nahi hai.")
+                lines.append("Is account ke Cloud Drive mein koi main folder nahi hai.")
             for path, size in folders:
                 lines.extend(folder_lines(path, size))
             for chunk in message_chunks(lines):
@@ -1623,7 +1623,7 @@ MANAGER_COMMANDS = {
     "promoname": "Set promotional folder name",
     "savecredentials": "Save credentials for a managed account",
     "folders": "Browse MEGA folders and files",
-    "allfolders": "List folders and sizes across your accounts",
+    "allfolders": "List main folders and sizes across your accounts",
     "newfolder": "Create a folder",
     "auto": "Toggle automatic account selection",
     "search": "Search managed accounts",

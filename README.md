@@ -55,7 +55,13 @@ One Telegram bot for bulk renaming and for managing multiple MEGA accounts. The 
 
 ### Folder sizes
 
-Send `/allfolders` in your private bot chat to list folders across your connected MEGA accounts, with their sizes in GB.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:ee2e8e2237590c9e688ab2db366065fa14f07ba572653180cea70d607c62f8d5 -->
+
+Send `/allfolders` in your private bot chat to list main folders across your connected MEGA accounts, with their sizes in GB.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 
@@ -82,7 +88,13 @@ Folder sizes include files in subfolders. Accounts with incomplete listings are 
 
 <!-- coderabbit-ai-generated-section:v1:9ade1f158c41cf4d97372203b1f5023b259b172c6460520f585c8e199aa8f5bf -->
 
-The command lists folders in Cloud Drive, including nested folders. Long lists are sent as multiple messages.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c0b0d9a2d2cc0babb25abed6bf01b9840c9fb5618a8a8dbb5695fff28cd11aee -->
+
+The command lists only the main folders in Cloud Drive. Long lists are sent as multiple messages.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 
