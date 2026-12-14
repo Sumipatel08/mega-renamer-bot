@@ -10,11 +10,11 @@ from Crypto.PublicKey import RSA
 from mega import Mega
 from mega.crypto import (
     a32_to_base64, a32_to_str, base64_url_decode, base64_url_encode,
-    decrypt_attr, decrypt_key, encrypt_key,
+    decrypt_key, encrypt_key,
 )
 
 from .client import MegaError
-from .crypto import a32_to_b64, a32_to_bytes, b64_to_a32, b64url_decode, b64url_encode, bytes_to_a32, encrypt_attr
+from .crypto import a32_to_b64, a32_to_bytes, b64_to_a32, b64url_decode, b64url_encode, bytes_to_a32, decrypt_attr, encrypt_attr
 
 LINK_RE = re.compile(
     r"https?://(?:www\.)?mega\.(?:nz|co\.nz|io)/(?:file/[\w-]+#[\w-]+|folder/[\w-]+#[\w-]+|#![\w-]+![\w-]+|#F![\w-]+![\w-]+)(?![\w/#?!&=-])",
@@ -104,6 +104,15 @@ class SessionMega(Mega):
         self.master_key = tuple(client.master_key)
         self.request_id = client.req_id
         self._trash_folder_node_id = None
+
+    def _process_file(self, file, shared_keys):
+        # The SDK decodes decrypted JSON as Latin-1. Preserve its key/share
+        # handling, then decode the original attribute bytes as UTF-8.
+        encrypted_attrs = file.get("a")
+        processed = super()._process_file(file, shared_keys)
+        if processed.get("t") in (0, 1) and isinstance(processed.get("a"), dict):
+            processed["a"] = decrypt_attr(base64_url_decode(encrypted_attrs), processed["k"])
+        return processed
 
     def api(self, commands, *, public_folder=None):
         result, = asyncio.run_coroutine_threadsafe(

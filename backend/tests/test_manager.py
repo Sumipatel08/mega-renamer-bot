@@ -285,6 +285,93 @@ def test_save_public_folder_resolves_copy_and_never_retries(reply, expected):
     asyncio.run(flow())
 
 
+@pytest.mark.parametrize("empty_reply", [False, True])
+def test_automatic_copy_verifies_unicode_names_from_real_decoding_paths(empty_reply):
+    from megabot import promotion
+    from megabot.crypto import decrypt_key, b64_to_a32
+
+    async def flow():
+        share_key, master_key = [9, 10, 11, 12], [1, 2, 3, 4]
+        entries = [
+            ("ROOT", None, 1, [5, 6, 7, 8], {"n": "Source ❤️"}),
+            ("SUB", "ROOT", 1, [7, 8, 9, 10], {"n": "हिंदी ❤️"}),
+            ("FILE", "SUB", 0, [1, 2, 3, 4, 5, 6, 7, 8], {"n": "फ़ाइल.mkv", "c": "fingerprint"}),
+        ]
+        node_map = {handle: (key, attrs) for handle, _, _, key, attrs in entries}
+        copied, calls = [], []
+        def name_key(key):
+            return [key[i] ^ key[i + 4] for i in range(4)] if len(key) == 8 else key
+        def respond(req):
+            commands = json.loads(req.content)
+            cmd, = commands
+            calls.append(cmd["a"])
+            if cmd["a"] == "f" and "n" in req.url.params:
+                nodes = []
+                for h, parent, kind, key, attrs in entries:
+                    node = {"h": h, "t": kind, "k": "ROOT:" + a32_to_b64(encrypt_key(key, share_key)),
+                            "a": b64url_encode(encrypt_attr(attrs, name_key(key)))}
+                    if parent:
+                        node["p"] = parent
+                    nodes.append(node)
+                return httpx.Response(200, json=[{"f": nodes}])
+            if cmd["a"] == "f":
+                return httpx.Response(200, json=[{"f": [{"h": "DRIVE", "t": 2}] + copied}])
+            assert cmd["a"] == "p" and not copied
+            id_map = {"ROOT": "NEWROOT", "SUB": "NEWSUB", "FILE": "NEWFILE"}
+            for node in cmd["n"]:
+                old_handle = node["h"]
+                key = decrypt_key(b64_to_a32(node["k"]), master_key)
+                assert list(key) == node_map[old_handle][0]
+                copied.append({"h": id_map[old_handle], "t": node["t"],
+                               "p": id_map.get(node.get("p"), "DRIVE"), "u": "owner",
+                               "k": "owner:" + node["k"], "a": node["a"]})
+            return httpx.Response(200, json=[[] if empty_reply else {"f": [{"h": "NEWROOT", "p": "DRIVE"}]}])
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            client = MegaClient(http, "sid", master_key, "owner")
+            manager = Manager(SimpleNamespace(owner_id=OWNER, store=SimpleNamespace(db=None),
+                                              walk=MegaRenamerBot.walk))
+            # Bind the real walk method used to traverse imported children.
+            manager.renamer.walk = lambda tree, h, folders: MegaRenamerBot.walk(manager.renamer, tree, h, folders)
+            manager.account_client = AsyncMock(return_value=client)
+            manager.refresh_storage = AsyncMock(return_value={"used": 0, "total": 1000})
+            manager.get_state = AsyncMock(return_value={})
+            manager.set_state = AsyncMock()
+            manager.get_share_link = AsyncMock(return_value="https://example.invalid/link")
+            req, _ = update()
+            url = "https://mega.nz/folder/PUBLIC01#" + a32_to_b64(share_key)
+            with patch.object(promotion, "prepare", new=AsyncMock(return_value=None)):
+                result = await manager.save_link(req, url, account={"id": "one", "label": "Test"},
+                    job_prefix="Channel", job_scope={"root": True, "folders": False, "files": True},
+                    job_keep_old=False, rename_on_copy=True)
+            assert result is True, req.message.reply_text.return_value.edit_text.await_args.args[0]
+            assert calls.count("p") == 1
+            assert "<b>Channel</b>" in req.message.reply_text.return_value.edit_text.await_args.args[0]
+            manager.get_share_link.assert_awaited_once_with({"id": "one", "label": "Test"}, "NEWROOT", expected_count=3)
+            tree = await client.fetch_tree()
+            assert tree.nodes["NEWSUB"].name == "हिंदी ❤️"
+            assert tree.nodes["NEWFILE"].name == "Channel.mkv"
+    asyncio.run(flow())
+
+
+@pytest.mark.parametrize("name", ["हिंदी ❤️", "café", "cafÃ©"])
+@pytest.mark.parametrize("sdk_attributes", [False, True])
+def test_manager_session_decodes_original_attributes_as_utf8(name, sdk_attributes):
+    from mega.crypto import encrypt_attr as sdk_encrypt_attr
+
+    key, master_key = [5, 6, 7, 8], [1, 2, 3, 4]
+    attrs = {"n": name, "description": "हिंदी", "note": "cafÃ©"}
+    encrypted = (sdk_encrypt_attr if sdk_attributes else encrypt_attr)(attrs, key)
+    client = SimpleNamespace(master_key=master_key, req_id="test")
+    session = ms.SessionMega(client, None)
+    node = {"h": "CHILD", "t": 1, "u": "owner",
+            "k": "owner:" + a32_to_b64(encrypt_key(key, master_key)),
+            "a": b64url_encode(encrypted)}
+    result = session._process_file(node, {})
+    assert result["a"] == attrs
+    assert list(result["key"]) == key
+
+
 @pytest.mark.parametrize("padding", [b"", b"x" * 11])
 def test_signup_challenge_and_key_derivation(padding):
     import hashlib
