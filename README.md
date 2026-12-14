@@ -120,7 +120,13 @@ Each folder link then creates a temporary inbox from [mail.tm](https://mail.tm) 
 
 <!-- coderabbit-ai-generated-section:v1:7be0986588346e1c551b5f8bcddf2f8b3d07b3611c73f20219ef1547ea2e9a41 -->
 
-- Signup attempts are separated by at least two minutes per process; errors stop automatic processing. Up to ten folder messages can wait while a job runs. Folder links are encrypted and saved in MongoDB using `SESSION_SECRET`; retain the original volume and key. In private chat, `/queue` lists pending and uncertain jobs. After a restart, `/queue resume` starts only pending jobs; `/queue discard ID` removes a pending job. A started or failed job may have partially completed: inspect the account and destination, then use `/queue resolve ID` to mark it resolved without retrying it. A failure or cancellation switches automatic mode OFF; use `/autocreate on` before resuming pending jobs. Inbox messages waiting in memory and manual folder jobs are not part of this queue.
+- Signup attempts are separated by at least two minutes per process; errors stop automatic processing. Up to ten folder messages can wait while a job runs. Folder links are encrypted and saved in MongoDB using `SESSION_SECRET`; retain the original volume and key. In private chat, `/queue` lists pending and uncertain jobs. After a restart, `/queue resume` starts only pending jobs; `/queue discard ID` removes a pending job. A started or failed job may have partially completed: inspect the account and destination, then use `/queue resolve ID` to mark it resolved without retrying it. <!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:827d78307af7cbe35017200f16264f0472eae7dc5916dd3e0c058a3ef0e5ff07 -->
+
+A failure or cancellation stops automatic mode. New folder links are blocked until you explicitly choose `/autocreate on` for new-account jobs or `/autocreate off` for normal saves. Check any uncertain job before resolving it; use `/autocreate on` before resuming pending jobs. Older uncertain jobs also block normal saves until you choose a mode.
+
+<!-- /coderabbit-ai-generated:v1 --> Inbox messages waiting in memory and manual folder jobs are not part of this queue.
 
 <!-- /coderabbit-ai-generated:v1 -->
 

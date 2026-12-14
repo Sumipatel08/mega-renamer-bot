@@ -131,6 +131,92 @@ def test_pending_waiter_survives_restart_and_failed_job_does_not_repeat():
     run(check)
 
 
+def test_failed_automatic_job_never_silently_saves_later_folder_in_existing_account():
+    from megabot import temporary_mail
+
+    async def check(store):
+        bot = MegaRenamerBot(store, OWNER)
+        manager = Manager(bot)
+        try:
+            await store.update_user(OWNER, prefix="Channel")
+            await manager.set_state(auto_create=True)
+            req, ctx = update(message_text=FIRST)
+            with patch.object(temporary_mail, "create_inbox",
+                              new=AsyncMock(side_effect=temporary_mail.TemporaryMailError("down"))):
+                await manager.guard(manager.on_text)(req, ctx)
+            state = await manager.get_state()
+            assert state["auto_create"] is False and state["auto_halted"] is True
+            assert await store.db.folder_queue.count_documents({"state": "uncertain"}) == 1
+            restarted = Manager(bot)
+            req, ctx = update(message_text=SECOND)
+            with patch.object(restarted, "save_link", new=AsyncMock()) as save:
+                await restarted.guard(restarted.on_text)(req, ctx)
+                save.assert_not_awaited()
+            assert "/queue" in req.message.reply_text.await_args.args[0]
+            assert await store.db.folder_queue.count_documents({"state": "uncertain"}) == 1
+            # Explicitly selecting normal mode restores the previous manual behavior.
+            req, ctx = update(args=["off"])
+            await restarted.guard(restarted.cmd_autocreate)(req, ctx)
+            req, ctx = update(message_text=SECOND)
+            with patch.object(restarted, "save_link", new=AsyncMock(return_value=True)) as save:
+                await restarted.guard(restarted.on_text)(req, ctx)
+                save.assert_awaited_once()
+        finally:
+            await bot.http.aclose()
+    run(check)
+
+
+def test_legacy_uncertain_job_blocks_silent_fallback_until_user_selects_mode():
+    async def check(store):
+        bot = MegaRenamerBot(store, OWNER)
+        manager = Manager(bot)
+        try:
+            await store.update_user(OWNER, prefix="Channel")
+            await manager.set_state(auto_create=False)  # A job stopped on the previous version.
+            req, _ = update(message_text=FIRST)
+            ids = await manager.folder_queue.enqueue(req, [(0, FIRST)])
+            await store.db.folder_queue.update_one({"_id": ids[0]}, {"$set": {"state": "uncertain"}})
+            req, ctx = update(message_text=SECOND)
+            with patch.object(manager, "save_link", new=AsyncMock()) as save:
+                await manager.guard(manager.on_text)(req, ctx)
+                save.assert_not_awaited()
+            assert "/queue" in req.message.reply_text.await_args.args[0]
+            # Turning on keeps the uncertainty gate, without replaying the old job.
+            req, ctx = update(args=["on"])
+            await manager.guard(manager.cmd_autocreate)(req, ctx)
+            req, ctx = update(message_text=SECOND)
+            with patch.object(manager, "auto_folder", new=AsyncMock()) as auto:
+                await manager.guard(manager.on_text)(req, ctx)
+                auto.assert_not_awaited()
+            assert await store.db.folder_queue.count_documents({"state": "queued"}) == 1
+        finally:
+            await bot.http.aclose()
+    run(check)
+
+
+def test_halted_folder_mode_is_private_and_does_not_block_file_links():
+    async def check(store):
+        bot = MegaRenamerBot(store, OWNER)
+        owner = Manager(bot)
+        member_id = OWNER + 1
+        other = Manager(bot, member_id)
+        try:
+            await store.update_user(member_id, authorized=True)
+            await owner.set_state(auto_create=False, auto_halted=True)
+            file_link = "https://mega.nz/file/ABCDEFGH#synthetic"
+            req, ctx = update(message_text=file_link)
+            with patch.object(owner, "save_link", new=AsyncMock(return_value=True)) as save:
+                await owner.guard(owner.on_text)(req, ctx)
+                save.assert_awaited_once()
+            req, ctx = update(owner=member_id, message_text=SECOND)
+            with patch.object(other, "save_link", new=AsyncMock(return_value=True)) as save:
+                await other.guard(other.on_text)(req, ctx)
+                save.assert_awaited_once()
+        finally:
+            await bot.http.aclose()
+    run(check)
+
+
 def test_restart_keeps_pending_links_in_order_and_denies_other_users():
     async def check(store):
         bot = MegaRenamerBot(store, OWNER)

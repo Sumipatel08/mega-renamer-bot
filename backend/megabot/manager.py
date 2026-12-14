@@ -630,7 +630,7 @@ class Manager:
             await update.effective_chat.send_message("Use /autocreate on or /autocreate off.")
             return
         active = ctx.args[0].lower() == "on" if ctx.args else not (await self.get_state()).get("auto_create", False)
-        await self.set_state(auto_create=active)
+        await self.set_state(auto_create=active, auto_halted=False)
         await update.effective_chat.send_message(self.autocreate_message(active))
 
     @staticmethod
@@ -646,7 +646,7 @@ class Manager:
 
     async def on_autocreate_toggle(self, update, ctx):
         active = not (await self.get_state()).get("auto_create", False)
-        await self.set_state(auto_create=active)
+        await self.set_state(auto_create=active, auto_halted=False)
         await update.callback_query.answer("Auto-create ON" if active else "Auto-create OFF")
         await update.effective_chat.send_message(self.autocreate_message(active))
 
@@ -805,20 +805,20 @@ class Manager:
                 rename_on_copy=True, **options,
             ))
             if not completed:
-                await self.set_state(auto_create=False)
+                await self.set_state(auto_create=False, auto_halted=True)
                 await status.edit_text("Automatic mode stopped. See the link save message for what to check before restarting.")
             return completed
         except asyncio.CancelledError:
             if not self.auto_cancel.is_set():
                 raise
             # A user cancellation does not replay a partially completed MEGA operation.
-            await self.set_state(auto_create=False)
+            await self.set_state(auto_create=False, auto_halted=True)
             if status is not None:
                 await status.edit_text("Automatic mode stopped. Check the account and destination before restarting.")
             return False
         except Exception as error:
             self.renamer.fail_until[update.effective_user.id] = time.time() + 120
-            await self.set_state(auto_create=False)
+            await self.set_state(auto_create=False, auto_halted=True)
             if status is None:
                 raise
             reason = f"MEGA error {error.code}: {error}" if isinstance(error, MegaError) else (
@@ -1422,7 +1422,19 @@ class Manager:
             await update.message.reply_text("Finish or cancel the current folder job first.")
             return
         if links:
-            automatic = (await self.get_state()).get("auto_create", False)
+            state = await self.get_state()
+            automatic = state.get("auto_create", False)
+            # Old versions switched automatic mode off after an interrupted job.
+            # Do not silently route its next folder to an existing account.
+            if not automatic and any(ms.is_folder_link(link) for link in links):
+                halted = state.get("auto_halted")
+                if halted is True or (halted is None and await self.folder_queue.has_interrupted()):
+                    await update.message.reply_text(
+                        "Auto-create pichli job par ruk gaya hai; folder copy nahi hua. "
+                        "/queue se pichli job check karein. Naya account chahiye to /autocreate on, "
+                        "existing account mein save karna ho to /autocreate off bhejein."
+                    )
+                    return
             queue_ids = getattr(ctx, "_folder_queue_ids", {})
             for index, url in enumerate(links):
                 if automatic and ms.is_folder_link(url):
