@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from functools import wraps
 
 from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as K, Update
-from telegram.error import TelegramError
+from telegram.error import RetryAfter, TelegramError
 from telegram.ext import CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 from telegram.helpers import escape_markdown
 
@@ -21,7 +21,7 @@ from . import promotion
 from .client import MegaClient, MegaError
 from .credentials import CredentialConflict, CredentialUnavailable, CredentialVault
 from .folder_queue import FolderQueue
-from .folder_assistant import AssistantCommand, AssistantConfirmation, FolderAssistant, confirmation_from_reply, is_auto_cancel
+from .folder_listing import FolderListError, folder_lines, list_folders, message_chunks
 from .inbox import Inbox, valid_name
 from .names import new_name
 
@@ -62,13 +62,13 @@ HELP = (
     "🤖 /autocreate on|off ➥ har folder link par naya account\n"
     "⏹ /cancelauto ➥ current automatic job roko\n"
     "📋 /queue ➥ saved folder jobs dekho\n"
-    "🗣 /assistant on|off ➥ AI controls\n"
     "⚙️ /jobsettings ➥ main folder, subfolders aur files ON/OFF\n"
     "🔐 /newaccount `email password` ➥ apne email se account banao\n"
     "✅ /verified ➥ email verify hone par process shuru karo\n"
     "🔑 /addaccount `email password`\n   ➥ pehle se bana account jodo\n"
     "👥 /accounts ➥ accounts, khali jagah, switch\n"
     "📂 /folders ➥ kholo, rename, move, delete, share\n"
+    "📊 /allfolders ➥ sabhi folders aur size\n"
     "➕ /newfolder `naam` ➥ naya folder\n"
     "🔁 /auto ➥ auto switch ON/OFF\n"
     "🔎 /search `naam` ➥ saare accounts mein dhoondo\n"
@@ -220,9 +220,6 @@ class Manager:
                 state = await self.get_state()
                 automatic = state.get("auto_create", False) if links else False
                 queued_inbox = handler.__name__ == "on_media" or (handler.__name__ == "on_text" and not links and not self.folder_job and not state.get("pending") and not state.get("inbox_rename_id"))
-                if queued_inbox and handler.__name__ == "on_text" and self.auto_cancel and FolderAssistant.enabled(state) and FolderAssistant.configured() and is_auto_cancel(text):
-                    await self.cmd_cancelauto(update, ctx)
-                    return
                 if not queued_inbox and (not automatic or self.folder_job or not all(ms.is_folder_link(url) for url in links)):
                     return await self.busy(update)
                 if self.auto_waiting >= 10:
@@ -261,10 +258,7 @@ class Manager:
                             await chat.send_message("Folder queue mein save hai. /queue se status dekhein aur pending jobs resume karein.")
                             return
                 if queued:
-                    if queued_inbox and handler.__name__ == "on_text" and FolderAssistant.enabled(state) and FolderAssistant.configured():
-                        await chat.send_message("Message queued; current job ke baad process hoga.")
-                    else:
-                        await chat.send_message("Inbox message queued; current job ke baad save hoga." if queued_inbox else "Folder link queued; it will be processed after the current job.")
+                    await chat.send_message("Inbox message queued; current job ke baad save hoga." if queued_inbox else "Folder link queued; it will be processed after the current job.")
                 async with self.lock:
                     if self.user_id != self.renamer.owner_id and not (await self.renamer.user(update)).get("authorized"):
                         if update.callback_query:
@@ -295,21 +289,11 @@ class Manager:
                         return await self.busy(update)
                     busy_accounts.update(emails)
                     try:
-                        result = await handler(update, ctx)
+                        await handler(update, ctx)
                     except (MissingSession, MegaError) as error:
-                        result = None
                         await chat.send_message(describe(error))
                     finally:
                         busy_accounts.difference_update(emails)
-                if isinstance(result, (AssistantCommand, AssistantConfirmation)):
-                    if queued:
-                        self.auto_waiting -= 1
-                        queued = False
-                    from .assistant_commands import dispatch, dispatch_confirmation
-                    if isinstance(result, AssistantConfirmation):
-                        await dispatch_confirmation(self, update, ctx, result)
-                    else:
-                        await dispatch(self, update, ctx, result)
             finally:
                 if queued:
                     self.auto_waiting -= 1
@@ -717,7 +701,6 @@ class Manager:
             await update.message.reply_text("Set a prefix with /prefix, or disable all rename options in /jobsettings.")
             return False
         keep_old = await self.keep_original_names()
-        await self.set_state(last_import=None, assistant_pending=None, assistant_command_pending=None)
         try:
             url = await self.folder_queue.claim(item_id)
         except Exception:
@@ -1098,6 +1081,41 @@ class Manager:
         text = "🔎 " + sb(f"{len(hits)} RESULTS") + f" '{query}'\n\n" + "\n".join(lines) + more + note + CREDIT
         await msg.edit_text(text[:4000], reply_markup=K(rows))
 
+    async def cmd_allfolders(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        async def send(text, **kwargs):
+            for attempt in range(4):
+                try:
+                    return await update.effective_chat.send_message(text, **kwargs)
+                except RetryAfter as error:
+                    if attempt == 3:
+                        raise
+                    await asyncio.sleep(error.retry_after)
+
+        accounts = await self.db.mega_accounts.find({}, {"_id": 0}).sort("created_at", 1).to_list(None)
+        if not accounts:
+            await send("Koi MEGA account nahi juda. /addaccount se account jodein.")
+            return
+        await send("📂 Sabhi accounts ke folders aur size check ho rahe hain…")
+        for account in accounts:
+            label = str(account.get("label") or "Account")[:120]
+            header = f"👤 <b>{html.escape(label)}</b>"
+            try:
+                client = await self.account_client(account)
+                folders = await list_folders(client)
+            except (MissingSession, MegaError, FolderListError) as error:
+                if isinstance(error, MegaError) and error.code == -15:
+                    await self.expire_account(account)
+                reason = describe(error) if not isinstance(error, FolderListError) else "Folder ya file ka size poora padh nahi paaya."
+                await send(f"{header}\n⚠️ {html.escape(reason)}", parse_mode="HTML")
+                continue
+            lines = [header]
+            if not folders:
+                lines.append("Is account ke Cloud Drive mein koi folder nahi hai.")
+            for path, size in folders:
+                lines.extend(folder_lines(path, size))
+            for chunk in message_chunks(lines):
+                await send(chunk, parse_mode="HTML")
+
     def with_prefix(self, prefix: str, name: str) -> str:
         if name.startswith(prefix):
             return name
@@ -1146,41 +1164,6 @@ class Manager:
             f"Active: {acc['label']} ({acc['email']})\nSave folder: {acc.get('save_folder_name') or 'Cloud Drive'}\nAuto switch: {'ON' if s.get('auto_switch') else 'OFF'}\nPrefix: {s.get('prefix') or 'koi nahi'}"
         )
 
-    async def cmd_assistant(self, update, ctx):
-        args = ctx.args
-        if len(args) > 1 or (args and args[0].lower() not in ("on", "off", "cancel")):
-            await update.message.reply_text("Use /assistant on, /assistant off, ya /assistant cancel.")
-            return
-        action = args[0].lower() if args else "status"
-        if action == "cancel":
-            await self.set_state(assistant_pending=None, assistant_command_pending=None)
-            await update.message.reply_text("Assistant ka pending sawaal cancel hua.")
-            return
-        if action == "off":
-            await self.set_state(assistant_enabled=False, assistant_pending=None, assistant_command_pending=None)
-            await update.message.reply_text("AI assistant OFF. Plain text phir /inbox mein save hoga.")
-            return
-        if action == "on":
-            if not FolderAssistant.configured():
-                setting = FolderAssistant.key_name() or "ASSISTANT_PROVIDER"
-                await update.message.reply_text(f"AI setup nahi hai. Server owner {setting} configure karke bot restart karein.")
-                return
-            provider = FolderAssistant.provider()
-            await self.set_state(assistant_enabled=True, assistant_provider=provider, assistant_pending=None, assistant_command_pending=None)
-            if provider == "gemini":
-                note = "Google free tier content apne products improve karne ke liye use kar sakta hai."
-                label = "Google Gemini"
-            else:
-                note = "OpenAI API usage par charges lag sakte hain."
-                label = "OpenAI"
-            await update.message.reply_text(f"AI assistant ON ({label}). Plain text messages {label} ko bheje jayenge; links aur commands nahi. {note} Accounts, folders, settings aur jobs ke liye boliye; commands bhi chalenge. Confirm ke liye message ko reply mein haan/nahi likhein. Password private commands mein dein.")
-            return
-        state = await self.get_state()
-        status = "ON" if FolderAssistant.enabled(state) and FolderAssistant.configured() else "OFF"
-        label = {"gemini": "Google Gemini", "openai": "OpenAI"}.get(FolderAssistant.provider(), "unknown provider")
-        note = " Google free tier content apne products improve karne ke liye use kar sakta hai." if FolderAssistant.provider() == "gemini" else ""
-        await update.message.reply_text(f"AI assistant {status} ({label}). /assistant on se shuru karein; plain text {label} ko bheja jayega.{note} /assistant off se band. Accounts, folders, settings aur jobs ke liye likhein; commands hamesha chalenge.")
-
     async def pick_account_for(self):
         s = await self.get_state()
         if not s.get("auto_switch"):
@@ -1205,11 +1188,6 @@ class Manager:
             if cancelled and cancelled.is_set():
                 raise asyncio.CancelledError
 
-        try:
-            await self.set_state(last_import=None, assistant_pending=None, assistant_command_pending=None)
-        except Exception:
-            await update.message.reply_text("Last link context update nahi hua; copy shuru nahi hui. Database check karein.")
-            return False
         msg = await update.message.reply_text("Link check ho raha hai...")
         is_folder = ms.is_folder_link(url)
         try:
@@ -1370,11 +1348,6 @@ class Manager:
                     return False
             kb = None
             if new_h:
-                if is_folder:
-                    try:
-                        await self.set_state(last_import={"account_id": acc["id"], "handle": new_h})
-                    except Exception:
-                        extra += "\nAI assistant ke liye last folder save nahi hua; naya folder link import karein."
                 kb = K([[B("✏️ Naam badlo", callback_data=f"r:{acc['id']}:{new_h}"),
                          B("📂 Kholo" if is_folder else "⚙️ Options", callback_data=f"{'o' if is_folder else 'i'}:{acc['id']}:{new_h}")]])
             await msg.edit_text(
@@ -1411,7 +1384,6 @@ class Manager:
             if len(links) != 1 or not ms.is_folder_link(links[0]):
                 await update.message.reply_text("Send exactly one valid MEGA folder link, or /cancelnewaccount.")
                 return
-            await self.set_state(last_import=None, assistant_pending=None, assistant_command_pending=None)
             self.folder_job["url"] = links[0]
             await update.message.reply_text(
                 "Folder link ready. Send /newaccount email password with your own email; "
@@ -1448,14 +1420,6 @@ class Manager:
             return
         pending = (await self.get_state()).get("pending")
         if not pending:
-            state = await self.get_state()
-            if FolderAssistant.enabled(state) and FolderAssistant.configured():
-                confirmation = confirmation_from_reply(update, ctx)
-                if confirmation:
-                    return confirmation
-            handled = await FolderAssistant(self).handle(update, state)
-            if handled:
-                return handled
             try:
                 await Inbox(self).save_text(update, update.message.text)
             except Exception:
@@ -1646,7 +1610,6 @@ MANAGER_COMMANDS = {
     "autocreate": "Automatically create an account for each folder",
     "cancelauto": "Stop the current automatic job",
     "queue": "View and resume saved folder jobs",
-    "assistant": "Turn the AI folder assistant on or off",
     "jobsettings": "Choose which items to rename",
     "verified": "Connect your verified new account",
     "resumejob": "Resume a waiting folder job",
@@ -1660,6 +1623,7 @@ MANAGER_COMMANDS = {
     "promoname": "Set promotional folder name",
     "savecredentials": "Save credentials for a managed account",
     "folders": "Browse MEGA folders and files",
+    "allfolders": "List folders and sizes across your accounts",
     "newfolder": "Create a folder",
     "auto": "Toggle automatic account selection",
     "search": "Search managed accounts",

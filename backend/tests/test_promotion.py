@@ -124,7 +124,6 @@ def test_folder_job_adds_promo_after_rename_and_shares_complete_tree():
             assert events == ['copy', 'rename', 'mkdir', 'upload', 'share']
             assert 'Promo file add' in req.message.reply_text.return_value.edit_text.await_args.args[0]
             assert (await Inbox(manager).item(doc['_id']))['upload_state'] == 'saved'
-            assert (await manager.get_state())['last_import'] == {'account_id': 'one', 'handle': 'copy'}
         finally:
             await bot.http.aclose()
     run(check)
@@ -147,7 +146,7 @@ def test_file_link_reuses_existing_promo_folder_beside_file():
             raise AssertionError('mkdir should not be called')
         try:
             doc = await save_promo(manager)
-            await manager.set_state(promotion_item_id=doc['_id'], last_import={'account_id': 'one', 'handle': 'old-folder'})
+            await manager.set_state(promotion_item_id=doc['_id'])
             req, _ = update()
             with patch.object(manager, 'run', new=operation), patch.object(manager, 'account_client', new=AsyncMock(return_value=client)), \
                     patch.object(manager, 'refresh_storage', new=AsyncMock(return_value={'used': 0, 'total': 999})), \
@@ -157,7 +156,6 @@ def test_file_link_reuses_existing_promo_folder_beside_file():
                 upload.assert_awaited_once_with(client, b'synthetic promo', 'promo.txt', 'promoh')
                 share.assert_awaited_once_with(account, 'copyfile')
             assert 'bagal' in req.message.reply_text.return_value.edit_text.await_args.args[0]
-            assert (await manager.get_state())['last_import'] is None
         finally:
             await bot.http.aclose()
     run(check)

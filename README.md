@@ -49,9 +49,15 @@ One Telegram bot for bulk renaming and for managing multiple MEGA accounts. The 
 
 <!-- coderabbit-ai-generated-section:v1:a7ff6f388c0a525fde2da47da6428d8388c6ad670878ed2e895408aaa561ae63 -->
 
-### Optional AI assistant
+<!-- coderabbit-ai-generated:v1 -->
 
-The optional assistant interprets written Hindi, Hinglish and English requests for existing bot actions, including accounts, folders, files, inbox, promo, settings, jobs and owner controls. Existing commands and buttons remain available whether AI is on or off. Each authorized user opts in privately with `/assistant on`; `/assistant off` stops AI and `/assistant cancel` clears an unfinished clarification. `/assistant` shows its status. The same private-chat and owner-only permissions apply to AI actions. Login and credential entry use the existing private commands; do not send passwords or API keys as plain text.
+<!-- coderabbit-ai-generated-section:v1:2da66adbef87430076cf474cdaa01169830e849c269d79493f832c3865b73e3b -->
+
+### Folder sizes
+
+Send `/allfolders` in your private bot chat to list folders across your connected MEGA accounts, with their sizes in GB.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 
@@ -59,18 +65,26 @@ The optional assistant interprets written Hindi, Hinglish and English requests f
 
 <!-- coderabbit-ai-generated-section:v1:79e4e0176089b590f01cd62f654523d189ba534f57dee140a2a147c2472ee746 -->
 
-1. Create a Gemini API key in [Google AI Studio](https://aistudio.google.com/apikey), choosing a **Free Tier** project without a linked billing account. Add `GEMINI_API_KEY` to the server's `backend/.env` and run `docker compose up -d` to recreate the bot. Gemini is the default provider and `GEMINI_MODEL` defaults to `gemini-3.8-flash`, which has a free tier subject to model, account, region and quota availability. The bot cannot verify your Google project's billing status; a paid project may incur charges. Check the [current pricing](https://ai.google.dev/gemini-api/docs/pricing) and your AI Studio billing tier. Never send the key in Telegram or commit it.
+<!-- coderabbit-ai-generated:v1 -->
 
-   To use the previous OpenAI integration instead, explicitly set `ASSISTANT_PROVIDER=openai` and `OPENAI_API_KEY` (optional `OPENAI_MODEL`); OpenAI API usage may incur charges. Existing OpenAI keys are ignored by the new default. Each user must send `/assistant on` again after changing providers, so a previous opt-in never sends messages to a different provider.
+<!-- coderabbit-ai-generated-section:v1:231c4717bb8d60292af9b16a35b4f9183a3d332b509fce06ac024a7e092c85c5 -->
+
+Folder sizes include files in subfolders. Accounts with incomplete listings are reported separately.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 <!-- coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated-section:v1:0ed05d6c58eea23f6d77c3429ea764e1e5c7d739262f76e41d6a750c8616d706 -->
 
-2. In the bot's private chat send `/assistant on`. For last-link requests, import a new MEGA folder link successfully; older imports made before the original assistant version cannot be identified automatically.
-3. Write a request such as `auto-create on karo`, `accounts dikhao`, `Films folder ka naam Cinema kar do`, or `last link ke folders dikhao`. Generic file and folder actions use the selected active account; requests specifically about the last link use that imported folder. Exact names or relative paths may be needed, especially when items have duplicate names. Last-link rename clarifications expire after ten minutes. A clear single-item rename runs without a separate confirmation and is not covered by `/undo`.
-4. Bulk `/rename` and `/undo` retain their preview and confirmation; deleting files, inbox items or accounts retains the existing confirmation. Press a button, or reply directly to the bot's confirmation message with `haan` or `nahi` while AI is on. If a name, action or permission is unclear, no automatic action is guaranteed; use the existing commands or buttons.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:9ade1f158c41cf4d97372203b1f5023b259b172c6460520f585c8e199aa8f5bf -->
+
+The command lists folders in Cloud Drive, including nested folders. Long lists are sent as multiple messages.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 
@@ -82,9 +96,21 @@ The optional assistant interprets written Hindi, Hinglish and English requests f
 
 <!-- coderabbit-ai-generated-section:v1:fac0f62c5cf76da677fe5e2339ec8f8cae8d2091f4c5d1512802c920d4b94bae -->
 
-When enabled, non-command plain-text messages are sent to the selected AI provider, including text ultimately saved to `/inbox`; commands, recognized MEGA links and media are handled separately. Common email, password, OTP and token patterns are intercepted locally, but this filter cannot identify every secret. Never send passwords, API keys or other sensitive data as plain text; use the existing private commands.
+<!-- coderabbit-ai-generated:v1 -->
 
-<!-- /coderabbit-ai-generated:v1 --> On Google's free tier, Google may use submitted content to improve its products; see [Google's pricing and terms](https://ai.google.dev/gemini-api/docs/pricing). For OpenAI, requests use `store: false` and OpenAI's separate data-handling terms apply. Ordinary text continues to be saved in `/inbox`; its existing auto-upload setting still applies. If quota is exhausted or AI is unavailable, no AI action is performed and the message is saved to the inbox. A failed or uncertain MEGA write is not retried automatically.
+<!-- coderabbit-ai-generated-section:v1:208dff6b54b35737613b7a57ea6c62ac2d6ae86165906a4a60d941a2cc75a976 -->
+
+The AI assistant has been removed. Text messages continue to be saved to the inbox.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- /coderabbit-ai-generated:v1 --><!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:027810408cada35c4f6c7160c87f41f08fd2410d1bf5a03c52a0cd42fa9da73d -->
+
+Use `/inbox` to review saved messages and files.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 
