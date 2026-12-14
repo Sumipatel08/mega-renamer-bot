@@ -14,7 +14,7 @@ from mega.crypto import (
 )
 
 from .client import MegaError
-from .crypto import a32_to_b64, a32_to_bytes, b64_to_a32, b64url_decode, b64url_encode, bytes_to_a32
+from .crypto import a32_to_b64, a32_to_bytes, b64_to_a32, b64url_decode, b64url_encode, bytes_to_a32, encrypt_attr
 
 LINK_RE = re.compile(
     r"https?://(?:www\.)?mega\.(?:nz|co\.nz|io)/(?:file/[\w-]+#[\w-]+|folder/[\w-]+#[\w-]+|#![\w-]+![\w-]+|#F![\w-]+![\w-]+)(?![\w/#?!&=-])",
@@ -248,6 +248,23 @@ def _source_tree_signature(nodes):
     if count != len(source):
         raise FolderCopyError("The source folder tree is incomplete")
     return signature, count
+
+
+def prepare_folder_names(nodes, flags, rename):
+    """Apply job names to the encrypted attributes of the destination copy."""
+    handles = {node["h"] for node in nodes}
+    prepared, changed = [], 0
+    for node in nodes:
+        is_file = node["t"] == 0
+        scope = "files" if is_file else "folders" if node.get("p") in handles else "root"
+        name = rename(node["name"], is_file) if flags[scope] else node["name"]
+        if name != node["name"]:
+            attrs = dict(node["_attrs"], n=name)
+            node = {**node, "name": name, "_attrs": attrs,
+                    "a": b64url_encode(encrypt_attr(attrs, _name_key(node["key"])))}
+            changed += 1
+        prepared.append(node)
+    return prepared, changed
 
 
 def _resolve_copied_root(m, dest, before, source_signature):

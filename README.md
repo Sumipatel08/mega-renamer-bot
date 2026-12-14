@@ -101,7 +101,13 @@ When enabled, non-command plain-text messages are sent to the selected AI provid
 - `/inboxauto on` saves the current selected account and folder as the destination for future inbox items; `/inboxauto off` stops automatic uploads. A failed or interrupted upload has an uncertain outcome: inspect the MEGA folder before manually unlocking a retry. Existing MEGA link handling and Manager rename prompts take precedence over inbox text. Keep the MongoDB volume and original `SESSION_SECRET` to retain inbox data.
 
 <!-- /coderabbit-ai-generated:v1 -->
-- To create a new account for each folder link, set `/prefix`, choose `/jobsettings`, and send `/autocreate on`. Each folder link then creates a new temporary inbox from [mail.tm](https://mail.tm), attempts one MEGA signup and verification, copies the folder, applies the selected rename options, and returns a share link when all steps succeed. Send `/autocreate off` to restore normal link handling; `/cancelauto` requests cancellation.
+- To create a new account for each folder link, set `/prefix`, choose `/jobsettings`, and send `/autocreate on`. <!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:6f3ba52043b60475f7f30b87afa0bbfd7da0634e3df9c1b67b53806d37df998b -->
+
+Each folder link then creates a temporary inbox from [mail.tm](https://mail.tm) and attempts one MEGA signup and verification. The bot copies the folder with the names selected in `/jobsettings`, checks them in the new account, and returns a share link after verification.
+
+<!-- /coderabbit-ai-generated:v1 --> Send `/autocreate off` to restore normal link handling; `/cancelauto` requests cancellation.
 <!-- coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated-section:v1:a3f3e9c0dec4bb2cabb47c476e14e12d14bdf15fe0c036d0786d3e8db7e55157 -->

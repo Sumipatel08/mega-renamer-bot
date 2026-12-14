@@ -6,6 +6,7 @@ import random
 import secrets
 import time
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from functools import wraps
 
@@ -800,7 +801,8 @@ class Manager:
             await self._auto_wait(0)
             options = {} if keep_old else {"job_keep_old": False}
             completed = bool(await self.save_link(
-                update, url, account=account, job_prefix=prefix, job_scope=scope, cancelled=self.auto_cancel, **options,
+                update, url, account=account, job_prefix=prefix, job_scope=scope, cancelled=self.auto_cancel,
+                rename_on_copy=True, **options,
             ))
             if not completed:
                 await self.set_state(auto_create=False)
@@ -1197,7 +1199,8 @@ class Manager:
                 best, best_free = a, free
         return best
 
-    async def save_link(self, update: Update, url: str, *, account=None, job_prefix=None, job_scope=None, cancelled=None, job_keep_old=True):
+    async def save_link(self, update: Update, url: str, *, account=None, job_prefix=None, job_scope=None,
+                        cancelled=None, job_keep_old=True, rename_on_copy=False):
         def check_cancelled():
             if cancelled and cancelled.is_set():
                 raise asyncio.CancelledError
@@ -1242,6 +1245,13 @@ class Manager:
             free = st["total"] - st["used"]
             warn = f"\n⚠️ Size {gb(li['size'])} hai, khali sirf {gb(free)}. Phir bhi copy kar raha hoon (MEGA app jaisa)." if free < li["size"] else ""
             extra = f"\n{li['folders']} folders, {li['files']} files" if is_folder else ""
+            rename_in_copy = rename_on_copy and is_job and any(flags.values())
+            if rename_in_copy:
+                payload, renamed_count = ms.prepare_folder_names(
+                    payload, flags, lambda name, is_file: self.import_name(job_prefix, name, is_file, job_keep_old),
+                )
+                expected_names = Counter((n["t"], tuple(n["key"]), n["name"]) for n in payload)
+                expected_root_name = ms.folder_info(payload)["name"]
             await msg.edit_text(f"Save ho raha hai: {li['name']} ({gb(li['size'])}){extra}{warn}...")
             check_cancelled()
             try:
@@ -1281,14 +1291,24 @@ class Manager:
                     root = tree.nodes.get(new_h)
                     if root is not None and not root.is_file:
                         all_nodes = list(self.renamer.walk(tree, new_h, True)) + [root]
-                        if len(all_nodes) == expected_count:
+                        if len(all_nodes) == expected_count and (
+                            not rename_in_copy or (
+                                root.name == expected_root_name and
+                                Counter((n.t, tuple(n.key), n.name) for n in all_nodes) == expected_names
+                            )
+                        ):
                             break
                 else:
                     await msg.edit_text(
-                        "Folder copy ho gaya, lekin MEGA ne poori listing nahi di. Rename shuru nahi hua. "
+                        ("Folder copy ho gaya, lekin MEGA mein naye naam verify nahi hue. " if rename_in_copy else
+                         "Folder copy ho gaya, lekin MEGA ne poori listing nahi di. Rename shuru nahi hua. ") +
                         "Naye account mein folder check karein; wahi link dobara bhejne se duplicate copy ban sakti hai."
                     )
                     return False
+            if rename_in_copy:
+                li["name"] = root.name
+                extra += f"\nRenamed: {renamed_count}"
+            elif is_job and any(flags.values()):
                 nodes = [node for node in all_nodes if (
                     flags["root"] if node.h == new_h else flags["files"] if node.is_file else flags["folders"]
                 )]

@@ -494,7 +494,8 @@ def test_folder_job_stops_before_share_on_partial_rename():
 
 
 @pytest.mark.parametrize("eventually_visible", [True, False])
-def test_automatic_import_waits_for_complete_tree_before_renaming(eventually_visible):
+@pytest.mark.parametrize("rename_on_copy", [False, True])
+def test_automatic_import_waits_for_complete_tree_before_renaming(eventually_visible, rename_on_copy):
     from megabot.client import Node, Tree
     from megabot.crypto import b64url_decode, decrypt_attr
 
@@ -526,12 +527,31 @@ def test_automatic_import_waits_for_complete_tree_before_renaming(eventually_vis
 
         http = httpx.AsyncClient(transport=httpx.MockTransport(mega))
         client = MegaClient(http, sid="synthetic", master_key=[3] * 4)
-        client.fetch_tree = AsyncMock(side_effect=[Tree(root="drive"), partial, complete if eventually_visible else partial, partial])
+        last = complete if eventually_visible or rename_on_copy else partial
+        client.fetch_tree = AsyncMock(side_effect=[Tree(root="drive"), partial, last, last])
         req, _ = update()
         cancelled = asyncio.Event()
-        payload = [{"h": "source", "t": 1, "name": "Movie"}, {"h": "original", "p": "source", "t": 0, "s": 10}]
+        payload = [
+            {"h": "source", "t": 1, "name": "Movie", "_attrs": {"n": "Movie"}, "key": [1] * 4},
+            {"h": "original", "p": "source", "t": 0, "s": 10, "name": "Film.mkv",
+             "_attrs": {"n": "Film.mkv", "c": "fingerprint"}, "key": [2] * 8},
+        ]
+        def copy(_account, operation, *args):
+            if operation == ms.public_folder_nodes:
+                return payload
+            assert operation == ms.import_folder_link
+            if rename_on_copy:
+                prepared = args[2]
+                attrs = [decrypt_attr(b64url_decode(n["a"]), key) for n, key in zip(prepared, ([1] * 4, [0] * 4))]
+                assert attrs == [{"n": "Channel"}, {"n": "Channel.mkv", "c": "fingerprint"}]
+                assert payload[0]["_attrs"]["n"] == "Movie"
+                if eventually_visible:
+                    for node, attr in zip((complete.nodes["copy"], complete.nodes["file"]), attrs):
+                        node.name, node.attrs = attr["n"], attr
+            return "copy"
+        op = AsyncMock(side_effect=copy)
         try:
-            with patch.object(manager, "run", new=AsyncMock(side_effect=[payload, "copy"])) as op, \
+            with patch.object(manager, "run", new=op), \
                     patch.object(manager, "set_state", new=AsyncMock()), \
                     patch.object(manager, "get_state", new=AsyncMock(return_value={})), \
                     patch.object(manager, "account_client", new=AsyncMock(return_value=client)), \
@@ -541,12 +561,13 @@ def test_automatic_import_waits_for_complete_tree_before_renaming(eventually_vis
                 result = await manager.save_link(
                     req, "https://mega.nz/folder/ABCDEFGH#key", account=acc,
                     job_prefix="Channel", job_scope="all", cancelled=cancelled, job_keep_old=False,
+                    rename_on_copy=rename_on_copy,
                 )
             assert op.await_count == 2  # One source read and one copy.
             if eventually_visible:
                 assert result is True
                 assert client.fetch_tree.await_count == 3
-                assert [[cmd["n"] for cmd in batch] for batch in writes] == [["file", "copy"]]
+                assert [[cmd["n"] for cmd in batch] for batch in writes] == ([] if rename_on_copy else [["file", "copy"]])
                 share.assert_awaited_once_with(acc, "copy", expected_count=2)
                 assert "<b>Channel</b>" in req.message.reply_text.return_value.edit_text.call_args.args[0]
             else:
@@ -945,8 +966,9 @@ def test_automatic_folder_creates_one_account_then_imports_and_shares():
                 assert args[1] == generated_passwords[0]
                 await save(args[0], saved)
                 return saved
-            async def finish(req, url, *, account, job_prefix, job_scope, cancelled, job_keep_old):
+            async def finish(req, url, *, account, job_prefix, job_scope, cancelled, job_keep_old, rename_on_copy):
                 events.append("copy-rename-share")
+                assert rename_on_copy is True
                 assert job_keep_old is False
                 assert account["email"] == "synthetic@example.invalid"
                 assert url.endswith("#key") and job_prefix == "Channel"
