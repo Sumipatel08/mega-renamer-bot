@@ -1,6 +1,7 @@
 import json
 import uuid
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -11,7 +12,7 @@ def now_iso():
 
 
 class Store:
-    """MongoDB persistence for per-user settings, jobs and logs. Passwords are never stored; MEGA sessions are Fernet-encrypted."""
+    """MongoDB persistence; MEGA sessions and Manager credentials are encrypted."""
 
     def __init__(self, db, secret):
         self.db = db
@@ -19,13 +20,38 @@ class Store:
 
     async def ensure_indexes(self):
         await self.db.bot_users.create_index("tg_id", unique=True)
+        await self.db.manager_credentials.create_index("email_hash", name="email_hash", unique=True)
         await self.db.mega_accounts.create_index("email", name="email", unique=True)
         await self.db.mega_accounts.create_index("id", name="id", unique=True)
         await self.db.mega_accounts.create_index("created_at", name="created_at")
         await self.db.share_keys.create_index([("acc", 1), ("h", 1)], name="acc_h", unique=True)
         await self.db.rename_jobs.create_index([("created_at", -1)])
         await self.db.rename_jobs.create_index([("tg_id", 1), ("created_at", -1)])
+        await self.db.rename_reviews.create_index([("user_id", 1), ("action_at", -1)])
         await self.db.bot_logs.create_index([("ts", -1)])
+        await self.db.telegram_inbox.create_index([("user_id", 1), ("created_at", -1)])
+        await self.db.folder_queue.create_index([("user_id", 1), ("state", 1), ("created_at", 1)])
+        await self.db.telegram_inbox.create_index(
+            [("user_id", 1), ("source_chat", 1), ("source_message", 1)], unique=True,
+            partialFilterExpression={"source_message": {"$exists": True}},
+        )
+
+    def manager_db(self, user_id, owner_id):
+        """Keep the owner's existing collections and isolate each approved user."""
+        if user_id == owner_id:
+            return self.db
+        suffix = f"_tg_{int(user_id)}"
+        return SimpleNamespace(**{
+            name: self.db[name + suffix]
+            for name in ("mega_accounts", "bot_state", "share_keys", "manager_credentials")
+        })
+
+    async def ensure_manager_indexes(self, db):
+        await db.manager_credentials.create_index("email_hash", name="email_hash", unique=True)
+        await db.mega_accounts.create_index("email", name="email", unique=True)
+        await db.mega_accounts.create_index("id", name="id", unique=True)
+        await db.mega_accounts.create_index("created_at", name="created_at")
+        await db.share_keys.create_index([("acc", 1), ("h", 1)], name="acc_h", unique=True)
 
     async def get_user(self, tg_id):
         return await self.db.bot_users.find_one({"tg_id": tg_id}, {"_id": 0})

@@ -11,6 +11,6 @@ export default function DeployGuide() {
   return <section className="panel resource-panel" data-testid="deploy-guide-panel"><div className="panel-heading"><div><div className="eyebrow">GETTING STARTED</div><h2>Setup &amp; deploy</h2><p>Apna bot ready karne ke quick steps.</p></div><span className="resource-icon"><BookOpen size={18} /></span></div>
     <div className="deploy-tabs" role="group" aria-label="Setup guide sections">{Object.keys(TABS).map((item) => <button key={item} onClick={() => setTab(item)} aria-pressed={tab === item} data-testid={`deploy-guide-tab-${item}`} className={tab === item ? "selected" : ""}>{item}</button>)}</div>
     <div className="code-header"><span><i /><i /><i /></span><span>{tab === "env" ? "ENVIRONMENT" : tab === "botfather" ? "BOTFATHER" : "TERMINAL"}</span></div><pre className="deploy-code" data-testid="deploy-guide-content">{TABS[tab].map((line) => (line.startsWith("#") || /^\d\./.test(line) ? line : `$ ${line}`)).join("\n")}</pre>
-    <p className="deploy-note">MEGA sessions encrypted rehte hain; passwords save nahi hote. Owner private chat mein /manager use kar sakta hai.</p>
+    <p className="deploy-note">MEGA sessions aur Manager credentials encrypted rehte hain. Owner private chat mein /credentials use kar sakta hai.</p>
   </section>;
 }

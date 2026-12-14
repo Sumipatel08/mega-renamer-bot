@@ -1,4 +1,6 @@
 import subprocess
+import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -89,6 +91,11 @@ class HostUpdateTests(unittest.TestCase):
         self.worker.fail_deploy = True
         self.assertEqual(self.worker.deploy(), "deploy")
 
+    def test_worker_commands_use_checkout_directory(self):
+        result = self.worker.run([sys.executable, "-c", "import os; print(os.getcwd())"])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(Path(result.stdout.strip()), self.checkout.resolve())
+
 
 class InstallerTests(unittest.TestCase):
     def test_installer_creates_supervised_service_for_compose_project(self):
@@ -112,7 +119,30 @@ class InstallerTests(unittest.TestCase):
             unit = files[0].read_text()
             self.assertIn('"--project" "synthetic-project"', unit)
             self.assertIn("Restart=always", unit)
+            self.assertNotIn("WorkingDirectory=", unit)
             self.assertIn(["systemctl", "--user", "enable", "--now", files[0].name], calls)
+
+    @unittest.skipUnless(shutil.which("systemd-analyze"), "systemd-analyze not available")
+    def test_generated_unit_passes_real_systemd_validation(self):
+        from unittest.mock import patch
+        from scripts import install_updater
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp) / "home"
+            root = Path(temp) / "repo with spaces %value"
+            scripts = root / "scripts"
+            scripts.mkdir(parents=True)
+            shutil.copy(Path(install_updater.__file__).with_name("mega_updater.py"), scripts / "mega_updater.py")
+            fake_file = scripts / "install_updater.py"
+            def fake_run(args, **kwargs):
+                return subprocess.CompletedProcess(args, 0, '{"name":"synthetic-project"}' if args[0] == 'docker' else '', '')
+            with patch.object(install_updater, "__file__", str(fake_file)), \
+                    patch.object(install_updater.Path, "home", return_value=home), \
+                    patch.object(install_updater.shutil, "which", return_value=sys.executable), \
+                    patch.object(install_updater.subprocess, "run", side_effect=fake_run):
+                self.assertEqual(install_updater.main(), 0)
+            unit, = (home / ".config/systemd/user").glob("*.service")
+            result = subprocess.run(["systemd-analyze", "verify", str(unit)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_systemd_arguments_escape_special_characters(self):
         from scripts.install_updater import quote

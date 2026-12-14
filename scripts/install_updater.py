@@ -31,8 +31,10 @@ def main():
         unit_dir.mkdir(parents=True, exist_ok=True)
         name = "mega-renamer-updater-" + hashlib.sha256(str(root).encode()).hexdigest()[:12] + ".service"
         command = " ".join(map(quote, [python, str(root / "scripts/mega_updater.py"), "--root", str(root), "--project", project]))
+        # The worker passes its absolute checkout path as cwd to Git and Compose.
+        # WorkingDirectory= does not parse ExecStart-style quoted arguments.
         unit = ("[Unit]\nDescription=MEGA Renamer host updater\nAfter=network-online.target\n\n"
-                "[Service]\nType=simple\nWorkingDirectory=" + quote(str(root)) + "\nExecStart=" + command +
+                "[Service]\nType=simple\nExecStart=" + command +
                 "\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n")
         (unit_dir / name).write_text(unit)
     except (KeyError, ValueError, OSError):

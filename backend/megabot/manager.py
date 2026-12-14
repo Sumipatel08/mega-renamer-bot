@@ -1,19 +1,31 @@
-"""Owner's account and file manager, adapted from Sumipatel08/Mega_handler."""
+"""Private account and file manager, adapted from Sumipatel08/Mega_handler."""
 import asyncio
+import html
+import logging
 import random
 import secrets
 import time
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from functools import wraps
 
 from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as K, Update
+from telegram.error import RetryAfter, TelegramError
 from telegram.ext import CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 from telegram.helpers import escape_markdown
 
 from . import manager_service as ms
 from . import temporary_mail
+from . import promotion
 from .client import MegaClient, MegaError
+from .credentials import CredentialConflict, CredentialUnavailable, CredentialVault
+from .folder_queue import FolderQueue
+from .folder_listing import FolderListError, folder_lines, list_folders, message_chunks
+from .inbox import Inbox, valid_name
+from .names import new_name
+
+log = logging.getLogger(__name__)
 
 
 def em(text):
@@ -49,18 +61,24 @@ HELP = (
     "🆕 /newjob ➥ naya account + folder copy aur rename\n"
     "🤖 /autocreate on|off ➥ har folder link par naya account\n"
     "⏹ /cancelauto ➥ current automatic job roko\n"
+    "📋 /queue ➥ saved folder jobs dekho\n"
     "⚙️ /jobsettings ➥ main folder, subfolders aur files ON/OFF\n"
     "🔐 /newaccount `email password` ➥ apne email se account banao\n"
     "✅ /verified ➥ email verify hone par process shuru karo\n"
     "🔑 /addaccount `email password`\n   ➥ pehle se bana account jodo\n"
     "👥 /accounts ➥ accounts, khali jagah, switch\n"
     "📂 /folders ➥ kholo, rename, move, delete, share\n"
+    "📊 /allfolders ➥ main folders aur size\n"
     "➕ /newfolder `naam` ➥ naya folder\n"
     "🔁 /auto ➥ auto switch ON/OFF\n"
     "🔎 /search `naam` ➥ saare accounts mein dhoondo\n"
     "🏷 /saveprefix `text` ➥ saved folders ke naam ke aage prefix (/saveprefix off)\n"
     "✏️ /renameactive ➥ selected account mein bulk rename\n"
     "📊 /status ➥ abhi ka account\n"
+    "🔐 /credentials ➥ saved account details (private chat)\n"
+    "📥 /inbox ➥ saved text aur files\n"
+    "🤖 /inboxauto on|off ➥ naye items MEGA par upload\n"
+    "📣 /promo ➥ har imported link ke liye promo file\n"
     "🖼 /wallpaper ➥ anime wallpaper\n\n"
     "🔗 " + sb("MEGA link bhejo") + " ➥ cloud mein save + aapka share link + rename button"
     + CREDIT
@@ -97,9 +115,21 @@ def job_scope_flags(scope):
     return dict(scope)
 
 
-def job_settings_keyboard(settings):
-    return K([[B(f"{label}: {'✅ ON' if settings[key] else '🚫 OFF'}", callback_data=f"jobtoggle:{key}")]
-              for key, label in JOB_RENAME_LABELS.items()])
+JOB_SETTINGS_TEXT = (
+    "⚙️ <b>Folder &amp; import settings</b>\n"
+    "<blockquote>❝ Naam ka style aapke control mein. ❞</blockquote>\n"
+    "<b>New folder jobs:</b> main folder, subfolders aur files select karein. "
+    "Naam mode new jobs aur /saveprefix se saved folder par lagega. "
+    "New job shuru hone ke baad uski settings nahi badalti.\n\n"
+    "Sirf prefix mode mein same extension wali files ke naam same ho sakte hain."
+)
+
+
+def job_settings_keyboard(settings, keep_old=False):
+    rows = [[B(f"{label}: {'✅ ON' if settings[key] else '🚫 OFF'}", callback_data=f"jobtoggle:{key}")]
+            for key, label in JOB_RENAME_LABELS.items()]
+    rows.append([B(f"📝 Naam: {'Prefix + purana' if keep_old else 'Sirf prefix'}", callback_data="jobname:toggle")])
+    return K(rows)
 
 
 class MissingSession(Exception):
@@ -119,17 +149,31 @@ def describe(error):
 
 
 class Manager:
-    def __init__(self, renamer):
+    def __init__(self, renamer, user_id=None):
         self.renamer = renamer
-        self.db = renamer.store.db
+        self.user_id = renamer.owner_id if user_id is None else user_id
+        self.db = (renamer.store.db if self.user_id == renamer.owner_id
+                   else renamer.store.manager_db(self.user_id, renamer.owner_id))
+        self.indexes_ready = self.user_id == renamer.owner_id
         self.lock = asyncio.Lock()
         self.pending_signup = None
         self.signup_timer = None
-        self.signup_after = 0
         self.folder_job = None
         self.folder_job_timer = None
         self.auto_cancel = None
         self.auto_waiting = 0
+        self.queue_saving = 0
+        self.queue_run_id = uuid.uuid4().hex
+        self.queue_mutex = asyncio.Lock()
+        self.folder_queue = FolderQueue(self)
+
+    @property
+    def signup_after(self):
+        return self.renamer.signup_after
+
+    @signup_after.setter
+    def signup_after(self, value):
+        self.renamer.signup_after = value
 
     def clear_signup(self):
         if self.signup_timer:
@@ -147,47 +191,96 @@ class Manager:
         @wraps(handler)
         async def guarded(update, ctx):
             chat = update.effective_chat
-            if not update.effective_user or not self.renamer.is_owner(update) or not chat or chat.type != "private":
+            user = update.effective_user
+            authorized = bool(user and user.id == self.user_id and (
+                self.user_id == self.renamer.owner_id or (await self.renamer.user(update)).get("authorized")
+            ))
+            if not authorized or not chat or chat.type != "private":
                 if update.callback_query:
-                    await update.callback_query.answer("Owner's private chat only.", show_alert=True)
+                    await update.callback_query.answer("Authorized user's private chat only.", show_alert=True)
                 elif handler.__name__ != "on_text" and update.effective_message:
-                    if handler.__name__ in ("cmd_addaccount", "cmd_newaccount"):
+                    if handler.__name__ in ("cmd_addaccount", "cmd_newaccount", "cmd_savecredentials"):
                         await self.delete_credentials(update)
-                    await update.effective_message.reply_text("Use this command in the owner's private chat.")
+                    await update.effective_message.reply_text("Use this command in your authorized private chat.")
                 return
-            if handler.__name__ in ("cmd_addaccount", "cmd_newaccount"):
+            if handler.__name__ in ("cmd_addaccount", "cmd_newaccount", "cmd_savecredentials"):
                 await self.delete_credentials(update)
             if handler.__name__ == "cmd_cancelauto":
                 await handler(update, ctx)
                 return
+            if handler.__name__ == "cmd_queue" and not ctx.args:
+                await handler(update, ctx)
+                return
             queued = False
+            queued_inbox = False
+            queue_ids = {}
             if self.lock.locked():
                 text = getattr(update.effective_message, "text", "") or ""
                 links = ms.LINK_RE.findall(text) if handler.__name__ == "on_text" else []
-                automatic = (await self.get_state()).get("auto_create", False) if links else False
-                if not automatic or self.folder_job or not all(ms.is_folder_link(url) for url in links):
+                state = await self.get_state()
+                automatic = state.get("auto_create", False) if links else False
+                queued_inbox = handler.__name__ == "on_media" or (handler.__name__ == "on_text" and not links and not self.folder_job and not state.get("pending") and not state.get("inbox_rename_id"))
+                if not queued_inbox and (not automatic or self.folder_job or not all(ms.is_folder_link(url) for url in links)):
                     return await self.busy(update)
                 if self.auto_waiting >= 10:
-                    await chat.send_message("Automatic folder queue is full. Send this link later.")
+                    await chat.send_message("Inbox queue full hai. Message thodi der baad dobara bhejein." if queued_inbox else "Automatic folder queue is full. Send this link later.")
                     return
                 self.auto_waiting += 1
                 queued = True
             try:
+                if handler.__name__ == "on_text" and not queued_inbox and not self.folder_job:
+                    text = getattr(update.effective_message, "text", "") or ""
+                    state = await self.get_state()
+                    links = ms.LINK_RE.findall(text)
+                    folders = [(i, url) for i, url in enumerate(links) if ms.is_folder_link(url)]
+                    if folders and state.get("auto_create", False) and not state.get("inbox_rename_id"):
+                        async with self.queue_mutex:
+                            if self.renamer.updater.maintenance:
+                                await chat.send_message("⏳ Update chal raha hai. Thodi der baad try karein.")
+                                return
+                            self.queue_saving += 1
+                            try:
+                                if self.lock.locked():
+                                    batches = await self.folder_queue.items.distinct("batch", {"user_id": self.user_id, "state": "queued"})
+                                    if len(batches) >= 10:
+                                        await chat.send_message("Automatic folder queue is full. Send this link later.")
+                                        return
+                                queue_ids = await self.folder_queue.enqueue(update, folders)
+                            except Exception:
+                                await chat.send_message("Queue save confirm nahi hua. /queue check karein; link dobara bhejne se pehle status dekhein.")
+                                return
+                            finally:
+                                self.queue_saving -= 1
+                        ctx._folder_queue_ids = queue_ids
+                        interrupted = await self.folder_queue.has_interrupted(ignore_live=True)
+                        older = await self.folder_queue.items.find_one({"user_id": self.user_id, "state": "queued", "origin": {"$ne": self.queue_run_id}})
+                        if interrupted or older:
+                            await chat.send_message("Folder queue mein save hai. /queue se status dekhein aur pending jobs resume karein.")
+                            return
                 if queued:
-                    await chat.send_message("Folder link queued; it will be processed after the current job.")
+                    await chat.send_message("Inbox message queued; current job ke baad save hoga." if queued_inbox else "Folder link queued; it will be processed after the current job.")
                 async with self.lock:
+                    if self.user_id != self.renamer.owner_id and not (await self.renamer.user(update)).get("authorized"):
+                        if update.callback_query:
+                            await update.callback_query.answer("Access revoked.", show_alert=True)
+                        else:
+                            await chat.send_message("Access revoked. Owner se authorization maangein.")
+                        return
+                    if not self.indexes_ready:
+                        await self.renamer.store.ensure_manager_indexes(self.db)
+                        self.indexes_ready = True
                     if self.renamer.updater.maintenance:
                         if update.callback_query:
                             await update.callback_query.answer("Update chal raha hai.", show_alert=True)
                         else:
                             await chat.send_message("⏳ Update chal raha hai. Thodi der baad try karein.")
                         return
-                    if queued and (not (await self.get_state()).get("auto_create", False) or self.folder_job):
+                    if queue_ids and (not (await self.get_state()).get("auto_create", False) or self.folder_job):
                         await chat.send_message("Queued folder was not processed because automatic mode stopped or another job started.")
                         return
                     # Reserve managed emails to avoid overlap with Renamer operations.
                     emails = {email.strip().lower() for email in await self.db.mega_accounts.distinct("email")}
-                    if handler.__name__ in ("cmd_addaccount", "cmd_newaccount") and ctx.args:
+                    if handler.__name__ in ("cmd_addaccount", "cmd_newaccount", "cmd_savecredentials") and ctx.args:
                         emails.add(ctx.args[0].strip().lower())
                     if handler.__name__ == "cmd_verified" and self.pending_signup:
                         emails.add(self.pending_signup[0])
@@ -221,10 +314,14 @@ class Manager:
         else:
             await update.effective_chat.send_message(msg)
 
+    @property
+    def vault(self):
+        return CredentialVault(self.renamer.store, self.db)
+
     async def account_client(self, acc):
         data = self.renamer.store.decode_session(acc)
         if not data:
-            owner = await self.renamer.store.get_user(self.renamer.owner_id) or {}
+            owner = await self.renamer.store.get_user(self.user_id) or {}
             if owner.get("email") == acc["email"]:
                 data = self.renamer.store.decode_session(owner)
         if not data:
@@ -232,12 +329,16 @@ class Manager:
         return MegaClient(self.renamer.http, data["sid"], data["mk"], data["uh"])
 
     async def expire_account(self, acc):
+        # A Manager account can share this user's Renamer session. Clear both
+        # copies only when they represent the same expired MEGA session.
+        account_session = self.renamer.store.decode_session(acc)
         if acc.get("session"):
             await self.db.mega_accounts.update_one({"id": acc["id"]}, {"$unset": {"session": ""}})
-        else:
-            owner = await self.renamer.store.get_user(self.renamer.owner_id) or {}
-            if owner.get("email") == acc["email"]:
-                await self.renamer.store.logout(self.renamer.owner_id)
+        owner = await self.renamer.store.get_user(self.user_id) or {}
+        owner_session = self.renamer.store.decode_session(owner)
+        if (owner.get("email") == acc["email"] and owner_session and
+                (not account_session or owner_session.get("sid") == account_session.get("sid"))):
+            await self.renamer.store.logout(self.user_id)
 
     async def run(self, acc, op, *args):
         client = await self.account_client(acc)
@@ -279,7 +380,11 @@ class Manager:
         return st
 
     async def cmd_start(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-        await update.message.reply_photo(random.choice(WALLPAPERS), caption=HELP, parse_mode="Markdown", reply_markup=START_KB)
+        try:
+            await update.message.reply_photo(random.choice(WALLPAPERS), caption="☁️ " + sb("MEGA MANAGER BOT") + " ☁️")
+        except TelegramError as error:
+            log.warning("Manager image could not be sent: %s", type(error).__name__)
+        await update.message.reply_text(HELP, parse_mode="Markdown", reply_markup=START_KB)
 
     async def cmd_wallpaper(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_photo(random.choice(WALLPAPERS), caption="🖼 " + sb("Anime Wallpaper") + CREDIT)
@@ -288,19 +393,40 @@ class Manager:
         if len(ctx.args) not in (2, 3) or "@" not in ctx.args[0]:
             await update.effective_chat.send_message("Use /addaccount email password [2fa] in this private chat.")
             return
-        email = ctx.args[0].strip().lower()
+        email, password = ctx.args[0].strip().lower(), ctx.args[1]
         account = await self.db.mega_accounts.find_one({"email": email}, {"_id": 0})
         owner = await self.renamer.user(update)
-        if account and self.renamer.store.decode_session(account):
-            await update.effective_chat.send_message("This account already has a saved session. Use /accounts.")
-            return
+        reused_manager = bool(account and self.renamer.store.decode_session(account))
+        reused_owner = bool(owner.get("email") == email and self.renamer.store.decode_session(owner))
+        if reused_manager or reused_owner:
+            if not reused_manager:
+                await self.save_account(email, None)
+            try:
+                saved = await self.vault.save(email, password, state="unverified", overwrite=False)
+                note = "Password encrypted save hua; existing session ke saath password verify nahi hua." if saved else "Existing saved credentials rakhe gaye; password dobara verify nahi hua."
+            except CredentialConflict:
+                note = "Existing saved credentials nahi badle. /savecredentials se manually update kar sakte hain."
+            except Exception:
+                note = "Credentials save confirm nahi hua. /savecredentials se dobara save karein."
+            await update.effective_chat.send_message("Account session already saved. Use /accounts. " + note)
+            if reused_manager:
+                return
+        else:
+            credentials_saved = True
 
-        if owner.get("email") == email and self.renamer.store.decode_session(owner):
-            await self.save_account(email, None)
-        elif not await self.renamer.authenticate(update.effective_user.id, ctx.args, save=self.save_account):
-            await update.effective_chat.send_message("MEGA login cooldown is active. Wait two minutes before trying again.")
-            return
-        await update.effective_chat.send_message("Account connected. Use /accounts to select it.")
+            async def save_authenticated(address, client):
+                nonlocal credentials_saved
+                await self.save_account(address, client)
+                try:
+                    await self.vault.save(address, password, state="verified", overwrite=True)
+                except Exception:
+                    credentials_saved = False
+
+            if not await self.renamer.authenticate(update.effective_user.id, ctx.args, save=save_authenticated):
+                await update.effective_chat.send_message("MEGA login cooldown is active. Wait two minutes before trying again.")
+                return
+            note = "Credentials encrypted save hue." if credentials_saved else "Credentials save confirm nahi hua; /savecredentials use karein."
+            await update.effective_chat.send_message("Account connected. Use /accounts to select it. " + note)
         if self.folder_job and self.folder_job.get("url") and self.folder_job.get("email") == email:
             account = await self.db.mega_accounts.find_one({"email": email}, {"_id": 0})
             await self.prepare_signup_and_finish(update, account, await self.account_client(account))
@@ -321,7 +447,8 @@ class Manager:
         await self.set_state(active_account_id=account["id"])
         job = self.folder_job
         self.clear_folder_job()
-        await self.save_link(update, job["url"], account=account, job_prefix=job["prefix"], job_scope=job["scope"])
+        options = {} if job.get("keep_old", True) else {"job_keep_old": False}
+        await self.save_link(update, job["url"], account=account, job_prefix=job["prefix"], job_scope=job["scope"], **options)
 
     async def save_account(self, email, client):
         count = await self.db.mega_accounts.count_documents({})
@@ -355,7 +482,20 @@ class Manager:
                              self.renamer.fail_until.get(email, 0)):
             await update.effective_chat.send_message("Wait two minutes before another MEGA login or signup attempt.")
             return
-        self.signup_after = time.time() + 120
+        try:
+            await self.vault.save(email, password, state="signup_unconfirmed", overwrite=False)
+        except CredentialConflict:
+            await update.effective_chat.send_message("Is email ke liye alag credentials pehle se saved hain. /credentials mein check karein.")
+            return
+        except Exception:
+            await update.effective_chat.send_message("Credentials save confirm nahi hua; signup start nahi kiya. /credentials check karein.")
+            return
+        async with self.renamer.signup_lock:
+            if time.time() < max(self.signup_after, self.renamer.fail_until.get(update.effective_user.id, 0),
+                                 self.renamer.fail_until.get(email, 0)):
+                await update.effective_chat.send_message("Wait two minutes before another MEGA login or signup attempt. Credentials saved under /credentials.")
+                return
+            self.signup_after = time.time() + 120
         client = MegaClient(self.renamer.http)
         try:
             await ms.begin_signup(client, email, password, email.split("@", 1)[0])
@@ -364,7 +504,8 @@ class Manager:
             self.clear_folder_job()
             await update.effective_chat.send_message(
                 "MEGA signup request could not be confirmed. Check your email and account before retrying. "
-                "The folder job was cleared. No retry was sent automatically; wait at least two minutes."
+                "The folder job was cleared. Credentials may be saved under /credentials. "
+                "No retry was sent automatically; wait at least two minutes."
             )
             return
         self.pending_signup = (email, password)
@@ -373,8 +514,8 @@ class Manager:
         self.signup_timer = asyncio.get_running_loop().call_later(1800, self.clear_signup)
         await update.effective_chat.send_message(
             "MEGA ko signup request bheji. Apne email par MEGA ka verification link khol kar "
-            "verification complete karo, phir yahan /verified bhejo. Password sirf memory mein "
-            "30 minute tak rahega; restart hone par /addaccount se connect karna hoga."
+            "verification complete karo, phir yahan /verified bhejo. Credentials encrypted save hain; "
+            "pending verification 30 minute mein expire hogi. /credentials se details dekhein."
         )
 
     async def cmd_verified(self, update, ctx):
@@ -383,15 +524,27 @@ class Manager:
             return
         email, password = self.pending_signup
         self.clear_signup()
+        credentials_saved = True
+
+        async def save_verified(address, client):
+            nonlocal credentials_saved
+            await self.save_account(address, client)
+            try:
+                await self.vault.save(address, password, state="verified", overwrite=True)
+            except Exception:
+                credentials_saved = False
+
         client = await self.renamer.authenticate(
-            update.effective_user.id, [email, password], save=self.save_account,
+            update.effective_user.id, [email, password], save=save_verified,
         )
         if not client:
             await update.effective_chat.send_message("Login cooldown active. Wait, then use /addaccount.")
             return
         account = await self.db.mega_accounts.find_one({"email": email}, {"_id": 0})
         await self.set_state(active_account_id=account["id"])
-        await update.effective_chat.send_message("Verified account connected and selected.")
+        await update.effective_chat.send_message(
+            "Verified account connected and selected." + (" Credentials encrypted save hue." if credentials_saved else " Credentials update confirm nahi hua; /credentials check karein.")
+        )
         await self.prepare_signup_and_finish(update, account, client)
 
     async def cmd_resumejob(self, update, ctx):
@@ -407,7 +560,7 @@ class Manager:
     async def cmd_cancelnewaccount(self, update, ctx):
         self.clear_signup()
         self.clear_folder_job()
-        await update.effective_chat.send_message("Pending signup and folder job cleared. Existing MEGA accounts were not changed.")
+        await update.effective_chat.send_message("Pending signup and folder job cleared. Existing MEGA accounts were not changed. Saved credentials remain available under /credentials.")
 
     async def job_settings(self):
         saved = (await self.get_state()).get("job_rename")
@@ -415,11 +568,20 @@ class Manager:
             saved = {}
         return {key: saved.get(key) if type(saved.get(key)) is bool else True for key in JOB_RENAME_LABELS}
 
+    async def keep_original_names(self):
+        state = await self.get_state()
+        value = state.get("job_keep_original")
+        return state.get("job_name_mode_version") == 1 and value is True
+
     async def cmd_jobsettings(self, update, ctx):
         await update.effective_chat.send_message(
-            "New folder job: rename options. Tap to switch ON/OFF. Changes apply to the next job.",
-            reply_markup=job_settings_keyboard(await self.job_settings()),
+            JOB_SETTINGS_TEXT, parse_mode="HTML",
+            reply_markup=job_settings_keyboard(await self.job_settings(), await self.keep_original_names()),
         )
+
+    async def on_open_job_settings(self, update, ctx):
+        await update.callback_query.answer()
+        await self.cmd_jobsettings(update, ctx)
 
     async def on_job_settings(self, update, ctx):
         query = update.callback_query
@@ -433,8 +595,18 @@ class Manager:
         )
         await query.answer("Updated")
         await query.edit_message_text(
-            "New folder job: rename options. Tap to switch ON/OFF. Changes apply to the next job.",
-            reply_markup=job_settings_keyboard(await self.job_settings()),
+            JOB_SETTINGS_TEXT, parse_mode="HTML",
+            reply_markup=job_settings_keyboard(await self.job_settings(), await self.keep_original_names()),
+        )
+
+    async def on_job_name_mode(self, update, ctx):
+        query = update.callback_query
+        keep_old = not await self.keep_original_names()
+        await self.set_state(job_keep_original=keep_old, job_name_mode_version=1)
+        await query.answer("Prefix + purana naam" if keep_old else "Sirf prefix")
+        await query.edit_message_text(
+            JOB_SETTINGS_TEXT, parse_mode="HTML",
+            reply_markup=job_settings_keyboard(await self.job_settings(), keep_old),
         )
 
     async def cmd_autocreate(self, update, ctx):
@@ -442,7 +614,7 @@ class Manager:
             await update.effective_chat.send_message("Use /autocreate on or /autocreate off.")
             return
         active = ctx.args[0].lower() == "on" if ctx.args else not (await self.get_state()).get("auto_create", False)
-        await self.set_state(auto_create=active)
+        await self.set_state(auto_create=active, auto_halted=False)
         await update.effective_chat.send_message(self.autocreate_message(active))
 
     @staticmethod
@@ -452,13 +624,13 @@ class Manager:
         return (
             "Auto-create ON: each MEGA folder link starts one new account using a temporary mailbox from https://mail.tm. "
             "Set /prefix and /jobsettings first. The email service can access verification messages. "
-            "Passwords are not saved; if the session expires, the account may be inaccessible. "
+            "MEGA credentials encrypted save honge; temporary inbox expire ho sakta hai. "
             "MEGA may reject or lock accounts. Use /cancelauto to stop."
         )
 
     async def on_autocreate_toggle(self, update, ctx):
         active = not (await self.get_state()).get("auto_create", False)
-        await self.set_state(auto_create=active)
+        await self.set_state(auto_create=active, auto_halted=False)
         await update.callback_query.answer("Auto-create ON" if active else "Auto-create OFF")
         await update.effective_chat.send_message(self.autocreate_message(active))
 
@@ -468,6 +640,81 @@ class Manager:
             await update.effective_chat.send_message("Cancellation requested. An in-flight request may finish first.")
         else:
             await update.effective_chat.send_message("No automatic job is running.")
+
+    async def cmd_queue(self, update, ctx):
+        chat = update.effective_chat
+        items = self.folder_queue.items
+        args = ctx.args
+        if not args:
+            rows = await items.find({"user_id": self.user_id, "state": {"$in": ["queued", "running", "uncertain"]}}).sort([("created_at", 1), ("index", 1)]).to_list(51)
+            if not rows:
+                await chat.send_message("📋 Folder queue khali hai.")
+                return
+            lines = ["📋 Saved folder queue:"]
+            for row in rows[:50]:
+                state = row["state"]
+                if state == "running" and (row.get("run_id") != self.queue_run_id or not self.lock.locked()):
+                    state = "uncertain"
+                lines.append(f"• {row['_id']} — {state} — {self.folder_queue.label(row)}")
+            if len(rows) > 50:
+                lines.append("Pehli 50 jobs dikh rahi hain; inke baad baaki dikhegi.")
+            lines.append("\nUncertain job ke account aur destination check karein; phir /queue resolve ID. Pending jobs ke liye /queue resume ya /queue discard ID.")
+            await chat.send_message("\n".join(lines))
+            return
+        if len(args) == 2 and args[0].lower() == "resolve":
+            result = await items.update_one({"_id": args[1], "user_id": self.user_id,
+                "state": {"$in": ["uncertain", "running"]}},
+                {"$set": {"state": "resolved"}, "$unset": {"url_enc": ""}})
+            await chat.send_message("Job resolved mark hui; woh dobara nahi chalegi. /queue resume se pending jobs shuru karein." if result.modified_count else "Uncertain job nahi mili. /queue check karein.")
+            return
+        if len(args) == 2 and args[0].lower() == "discard":
+            result = await items.update_one({"_id": args[1], "user_id": self.user_id, "state": "queued"},
+                {"$set": {"state": "discarded"}, "$unset": {"url_enc": ""}})
+            await chat.send_message("Pending job queue se hata di." if result.modified_count else "Pending job nahi mili. /queue check karein.")
+            return
+        if len(args) != 1 or args[0].lower() != "resume":
+            await chat.send_message("Use /queue, /queue resume, /queue discard ID, ya /queue resolve ID.")
+            return
+        if await self.folder_queue.has_interrupted():
+            await chat.send_message("Pichli job ka result uncertain hai. Account aur destination check karke /queue resolve ID bhejein.")
+            return
+        if not (await self.get_state()).get("auto_create", False):
+            await chat.send_message("Pehle /autocreate on karein; phir /queue resume bhejein.")
+            return
+        if self.folder_job:
+            await chat.send_message("Pehle current folder job finish ya cancel karein.")
+            return
+        rows = await items.find({"user_id": self.user_id, "state": "queued"}).sort([("created_at", 1), ("index", 1)]).to_list(1000)
+        if not rows:
+            await chat.send_message("Koi pending folder job nahi hai.")
+            return
+        for row in rows:
+            if not (await self.get_state()).get("auto_create", False):
+                break
+            if not await self.process_queued_folder(update, row["_id"]):
+                break
+
+    async def process_queued_folder(self, update, item_id):
+        scope = await self.job_settings()
+        prefix = (await self.renamer.user(update)).get("prefix")
+        if any(scope.values()) and not prefix:
+            await update.message.reply_text("Set a prefix with /prefix, or disable all rename options in /jobsettings.")
+            return False
+        keep_old = await self.keep_original_names()
+        try:
+            url = await self.folder_queue.claim(item_id)
+        except Exception:
+            await update.message.reply_text("Queue read ya claim confirm nahi hua. /queue check karein; job dobara shuru nahi hui.")
+            return False
+        if url is None:
+            await update.message.reply_text("Queue job available nahi hai ya pichla result uncertain hai. /queue check karein.")
+            return False
+        # If processing or the final database write is interrupted, the claim
+        # remains running and cannot be replayed automatically.
+        options = {} if keep_old else {"keep_old": False}
+        completed = bool(await self.auto_folder(update, url, prefix, scope, **options))
+        await self.folder_queue.finish(item_id, completed)
+        return completed
 
     async def _auto_wait(self, seconds):
         if self.auto_cancel.is_set():
@@ -480,7 +727,7 @@ class Manager:
             return
         raise asyncio.CancelledError
 
-    async def auto_folder(self, update, url, prefix, scope):
+    async def auto_folder(self, update, url, prefix, scope, *, keep_old=True):
         self.auto_cancel = asyncio.Event()
         status = None
         email = None
@@ -500,15 +747,30 @@ class Manager:
             reserved = True
             password = secrets.token_urlsafe(24)
             await self._auto_wait(0)
-            self.signup_after = time.time() + 120
+            await self.vault.save(email, password, state="signup_unconfirmed", overwrite=False)
+            await self._auto_wait(0)
+            while True:
+                async with self.renamer.signup_lock:
+                    await self._auto_wait(0)
+                    delay = max(self.signup_after, self.renamer.fail_until.get(update.effective_user.id, 0),
+                                self.renamer.fail_until.get(email, 0)) - time.time()
+                    if delay <= 0:
+                        self.signup_after = time.time() + 120
+                        break
+                await status.edit_text("Waiting between signup attempts…")
+                await self._auto_wait(delay)
             await ms.begin_signup(MegaClient(self.renamer.http), email, password, email.split("@", 1)[0])
             await status.edit_text("MEGA verification email ka wait ho raha hai…")
             code = await temporary_mail.wait_for_confirmation(self.renamer.http, inbox, cancelled=self.auto_cancel)
             await self._auto_wait(0)
             await ms.confirm_signup(MegaClient(self.renamer.http), code, email)
             await self._auto_wait(0)
+            async def save_auto(address, client):
+                await self.save_account(address, client)
+                await self.vault.save(address, password, state="verified", overwrite=True)
+
             client = await self.renamer.authenticate(
-                update.effective_user.id, [email, password], save=self.save_account,
+                update.effective_user.id, [email, password], save=save_auto,
             )
             if not client:
                 raise temporary_mail.TemporaryMailError("MEGA login cooldown is active")
@@ -520,24 +782,26 @@ class Manager:
             await self.set_state(active_account_id=account["id"])
             await status.edit_text("Account connected. Folder copy aur rename ho raha hai…")
             await self._auto_wait(0)
+            options = {} if keep_old else {"job_keep_old": False}
             completed = bool(await self.save_link(
                 update, url, account=account, job_prefix=prefix, job_scope=scope, cancelled=self.auto_cancel,
+                rename_on_copy=True, **options,
             ))
             if not completed:
-                await self.set_state(auto_create=False)
+                await self.set_state(auto_create=False, auto_halted=True)
                 await status.edit_text("Automatic mode stopped. See the link save message for what to check before restarting.")
             return completed
         except asyncio.CancelledError:
             if not self.auto_cancel.is_set():
                 raise
             # A user cancellation does not replay a partially completed MEGA operation.
-            await self.set_state(auto_create=False)
+            await self.set_state(auto_create=False, auto_halted=True)
             if status is not None:
                 await status.edit_text("Automatic mode stopped. Check the account and destination before restarting.")
             return False
         except Exception as error:
             self.renamer.fail_until[update.effective_user.id] = time.time() + 120
-            await self.set_state(auto_create=False)
+            await self.set_state(auto_create=False, auto_halted=True)
             if status is None:
                 raise
             reason = f"MEGA error {error.code}: {error}" if isinstance(error, MegaError) else (
@@ -546,7 +810,7 @@ class Manager:
             )
             await status.edit_text(
                 f"Automatic job stopped: {reason}. "
-                "Check the account and destination before retrying; no signup was retried automatically."
+                "Check /credentials, the account and destination before retrying; no signup was retried automatically."
             )
             return False
         finally:
@@ -567,15 +831,18 @@ class Manager:
         if any(scope.values()) and not prefix:
             await update.effective_chat.send_message("Set a prefix first with /prefix, then send /newjob.")
             return
+        keep_old = await self.keep_original_names()
         self.clear_folder_job()
         self.folder_job = {"prefix": prefix, "scope": scope}
+        if not keep_old:
+            self.folder_job["keep_old"] = False
         self.folder_job_timer = asyncio.get_running_loop().call_later(3600, self.clear_folder_job)
         await update.effective_chat.send_message(
             "Send one MEGA folder link. Then create an account with /newaccount email password "
             "and verify your email. The pending job expires after one hour or if the bot restarts. "
             "Options for this job: " + ", ".join(
                 f"{label}: {'ON' if scope[key] else 'OFF'}" for key, label in JOB_RENAME_LABELS.items()
-            )
+            ) + (". Naam: sirf prefix." if not self.folder_job.get("keep_old", True) else ". Naam: prefix + purana.")
         )
 
     async def cmd_renameactive(self, update, ctx):
@@ -594,8 +861,90 @@ class Manager:
 
         await self.renamer.run_rename(
             update, ctx, u, update.effective_user,
-            get_client=selected_client, expire_session=lambda: self.expire_account(acc),
+            get_client=selected_client, expire_session=lambda: self.expire_account(acc), managed_account=acc,
         )
+
+    async def credential_list(self, page=0):
+        rows, page, pages = await self.vault.list_page(page)
+        if not rows:
+            return ("🔐 <b>Saved MEGA credentials</b>\nAbhi koi credentials saved nahi hain. "
+                    "Purane passwords automatically recover nahi hote; managed account ke liye /savecredentials use karein."), None
+        buttons = []
+        for row in rows:
+            try:
+                email = self.vault.decrypt(row.get("email_ciphertext"))
+            except CredentialUnavailable:
+                email = "Unavailable: check SESSION_SECRET"
+            buttons.append([B(f"🔐 {email[:45]}", callback_data=f"cred:v:{row['_id']}")])
+        navigation = []
+        if page > 0:
+            navigation.append(B("⬅️ Previous", callback_data=f"cred:p:{page - 1}"))
+        if page + 1 < pages:
+            navigation.append(B("Next ➡️", callback_data=f"cred:p:{page + 1}"))
+        if navigation:
+            buttons.append(navigation)
+        return (f"🔐 <b>Saved MEGA credentials</b> · {page + 1}/{pages}\n"
+                "Account chunein. Password sirf aapki private chat mein dikhaya jayega."), K(buttons)
+
+    async def cmd_credentials(self, update, ctx):
+        text, keyboard = await self.credential_list()
+        await update.effective_chat.send_message(text, parse_mode="HTML", reply_markup=keyboard)
+
+    async def cmd_savecredentials(self, update, ctx):
+        if len(ctx.args) != 2 or "@" not in ctx.args[0]:
+            await update.effective_chat.send_message("Use /savecredentials email password in this private chat. 2FA code save nahi hota.")
+            return
+        email, password = ctx.args[0].strip().lower(), ctx.args[1]
+        if not await self.db.mega_accounts.find_one({"email": email}, {"_id": 1}):
+            await update.effective_chat.send_message("Pehle /addaccount se is account ko Manager mein jodein.")
+            return
+        try:
+            await self.vault.save(email, password, state="unverified", overwrite=True)
+        except Exception:
+            await update.effective_chat.send_message("Credentials save confirm nahi hua. /credentials check karein.")
+            return
+        await update.effective_chat.send_message("Credentials encrypted save hue. Password MEGA par verify nahi kiya gaya.")
+
+    async def on_credential_button(self, update, ctx):
+        query = update.callback_query
+        _, action, value = query.data.split(":", 2)
+        await query.answer()
+        if action == "p":
+            text, keyboard = await self.credential_list(int(value))
+            await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
+            return
+        record = await self.vault.get(value)
+        if not record:
+            await query.message.reply_text("Ye credentials ab available nahi hain. /credentials dobara kholein.")
+            return
+        if action == "d":
+            await self.vault.delete(value)
+            await query.edit_message_text("Saved credentials delete ho gaye. MEGA account par koi change nahi hua.")
+            return
+        if action == "r":
+            await query.edit_message_text(
+                "Saved credentials delete karein? MEGA account par koi change nahi hoga.",
+                reply_markup=K([[B("Haan, delete", callback_data=f"cred:d:{value}"),
+                                  B("Nahi", callback_data="cred:p:0")]]),
+            )
+            return
+        try:
+            email = self.vault.decrypt(record.get("email_ciphertext"))
+            password = self.vault.decrypt(record.get("password_ciphertext"))
+        except CredentialUnavailable:
+            await query.message.reply_text("Credentials decrypt nahi hue. Original SESSION_SECRET check karein.")
+            return
+        state = {"verified": "MEGA login verified", "unverified": "Password verify nahi hua", "signup_unconfirmed": "Signup/verification unconfirmed"}.get(record.get("state"), "Verification unknown")
+        try:
+            await query.message.reply_text(
+                f"🔐 <b>MEGA credentials</b>\n📧 Email: <code>{html.escape(email)}</code>\n"
+                f"🔑 Password: <code>{html.escape(password)}</code>\n<b>Status:</b> {state}\n\n"
+                "Telegram bot chat mein yeh message rahega; copy karne ke baad delete kar dein.",
+                parse_mode="HTML", disable_web_page_preview=True,
+                reply_markup=K([[B("🗑 Saved credentials delete karein", callback_data=f"cred:r:{value}")]]),
+            )
+        except Exception:
+            await query.message.reply_text("Credentials message nahi bheja ja saka. /credentials se dobara kholein.")
 
     async def accounts_view(self):
         accs = await self.db.mega_accounts.find({}, {"_id": 0}).sort("created_at", 1).to_list(100)
@@ -732,31 +1081,77 @@ class Manager:
         text = "🔎 " + sb(f"{len(hits)} RESULTS") + f" '{query}'\n\n" + "\n".join(lines) + more + note + CREDIT
         await msg.edit_text(text[:4000], reply_markup=K(rows))
 
+    async def cmd_allfolders(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        async def send(text, **kwargs):
+            for attempt in range(4):
+                try:
+                    return await update.effective_chat.send_message(text, **kwargs)
+                except RetryAfter as error:
+                    if attempt == 3:
+                        raise
+                    await asyncio.sleep(error.retry_after)
+
+        accounts = await self.db.mega_accounts.find({}, {"_id": 0}).sort("created_at", 1).to_list(None)
+        if not accounts:
+            await send("Koi MEGA account nahi juda. /addaccount se account jodein.")
+            return
+        await send("📂 Sabhi accounts ke main folders aur size check ho rahe hain…")
+        for account in accounts:
+            label = str(account.get("label") or "Account")[:120]
+            header = f"👤 <b>{html.escape(label)}</b>"
+            try:
+                client = await self.account_client(account)
+                folders = await list_folders(client)
+            except (MissingSession, MegaError, FolderListError) as error:
+                if isinstance(error, MegaError) and error.code == -15:
+                    await self.expire_account(account)
+                reason = describe(error) if not isinstance(error, FolderListError) else "Folder ya file ka size poora padh nahi paaya."
+                await send(f"{header}\n⚠️ {html.escape(reason)}", parse_mode="HTML")
+                continue
+            lines = [header]
+            if not folders:
+                lines.append("Is account ke Cloud Drive mein koi main folder nahi hai.")
+            for path, size in folders:
+                lines.extend(folder_lines(path, size))
+            for chunk in message_chunks(lines):
+                await send(chunk, parse_mode="HTML")
+
     def with_prefix(self, prefix: str, name: str) -> str:
         if name.startswith(prefix):
             return name
         return prefix + name if prefix[-1] in " -_|.]):" else f"{prefix} {name}"
 
+    def import_name(self, prefix: str, name: str, is_file: bool, keep_old: bool) -> str:
+        if keep_old:
+            return self.with_prefix(prefix, name)
+        return new_name(name, prefix, False, is_file) or name
+
     async def cmd_saveprefix(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         text = " ".join(ctx.args).strip()
         current = (await self.get_state()).get("prefix")
+        keep_old = await self.keep_original_names()
+        mode = "Prefix + purana naam" if keep_old else "Sirf prefix"
         if not text:
             await update.message.reply_text(
-                "🏷 " + sb("PREFIX") + f"\nAbhi: {current or 'koi nahi'}\n\n"
-                "Lagane ke liye: /saveprefix DD FREE DISH\nHatane ke liye: /saveprefix off\n"
-                "Phir har saved folder link ka naam apne aap 'prefix + purana naam' ho jayega." + CREDIT
+                "🏷 <b>Saved folder prefix</b>\n"
+                f"Abhi: <code>{html.escape(current or 'koi nahi')}</code>\n<b>Naam mode:</b> {mode}\n\n"
+                "Set: /saveprefix DD FREE DISH\nBand: /saveprefix off\n"
+                "Naam mode badalne ke liye /jobsettings kholein.", parse_mode="HTML"
             )
             return
         if text.lower() == "off":
             await self.set_state(prefix=None)
-            await update.message.reply_text("🏷 Prefix hata diya. Ab folders apne asli naam se save honge." + CREDIT)
+            await update.message.reply_text("🏷 <b>Prefix band.</b> Folders apne asli naam se save honge.", parse_mode="HTML")
             return
         if len(text) > 50:
             await update.message.reply_text("Prefix 50 akshar se chhota rakho.")
             return
         await self.set_state(prefix=text)
+        example = self.import_name(text, "abcd", False, keep_old)
         await update.message.reply_text(
-            "🏷 " + sb("PREFIX SET") + f"\n{text}\n\nMisaal: abcd ➥ {self.with_prefix(text, 'abcd')}" + CREDIT
+            f"🏷 <b>Prefix set:</b> <code>{html.escape(text)}</code>\n"
+            f"<b>Naam mode:</b> {mode}\n<blockquote>❝ abcd → {html.escape(example)} ❞</blockquote>\n"
+            "Naam mode badalne ke liye /jobsettings kholein.", parse_mode="HTML"
         )
 
     async def cmd_status(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -773,7 +1168,7 @@ class Manager:
         s = await self.get_state()
         if not s.get("auto_switch"):
             return await self.active_account()
-        best, best_free = None, -1
+        best, best_free = None, None
         for a in await self.db.mega_accounts.find({}, {"_id": 0}).to_list(100):
             try:
                 st = await self.refresh_storage(a)
@@ -783,11 +1178,12 @@ class Manager:
                 continue
             free = st["total"] - st["used"]
             a.update(st)
-            if free > best_free:
+            if best is None or free > best_free:
                 best, best_free = a, free
         return best
 
-    async def save_link(self, update: Update, url: str, *, account=None, job_prefix=None, job_scope=None, cancelled=None):
+    async def save_link(self, update: Update, url: str, *, account=None, job_prefix=None, job_scope=None,
+                        cancelled=None, job_keep_old=True, rename_on_copy=False):
         def check_cancelled():
             if cancelled and cancelled.is_set():
                 raise asyncio.CancelledError
@@ -802,8 +1198,23 @@ class Manager:
                 raise ValueError("Invalid folder job")
             acc = account or await self.pick_account_for()
             if not acc:
-                await msg.edit_text("Kisi bhi account se connect nahi ho paya. Thodi der baad try karo.")
+                if await self.db.mega_accounts.count_documents({}) == 0:
+                    await msg.edit_text(
+                        "Manager mein koi MEGA account nahi juda. Bot ki private chat mein "
+                        "/addaccount email password [2fa] se account jodein. "
+                        "Agar /login kiya hai, usi email ka saved session reuse ho sakta hai."
+                    )
+                else:
+                    await msg.edit_text(
+                        "Auto selection ko valid MEGA session nahi mila. /accounts check karein aur "
+                        "bot ki private chat mein /addaccount email password [2fa] se account reconnect karein."
+                    )
                 return
+            try:
+                promo = await promotion.prepare(self)
+            except promotion.PromotionError as error:
+                await msg.edit_text(f"Link copy shuru nahi hui: {error}")
+                return False
             check_cancelled()
             payload = await self.run(acc, ms.public_folder_nodes if is_folder else ms.link_info, url)
             check_cancelled()
@@ -812,6 +1223,13 @@ class Manager:
             free = st["total"] - st["used"]
             warn = f"\n⚠️ Size {gb(li['size'])} hai, khali sirf {gb(free)}. Phir bhi copy kar raha hoon (MEGA app jaisa)." if free < li["size"] else ""
             extra = f"\n{li['folders']} folders, {li['files']} files" if is_folder else ""
+            rename_in_copy = rename_on_copy and is_job and any(flags.values())
+            if rename_in_copy:
+                payload, renamed_count = ms.prepare_folder_names(
+                    payload, flags, lambda name, is_file: self.import_name(job_prefix, name, is_file, job_keep_old),
+                )
+                expected_names = Counter((n["t"], tuple(n["key"]), n["name"]) for n in payload)
+                expected_root_name = ms.folder_info(payload)["name"]
             await msg.edit_text(f"Save ho raha hai: {li['name']} ({gb(li['size'])}){extra}{warn}...")
             check_cancelled()
             try:
@@ -834,44 +1252,87 @@ class Manager:
                 return False
             if is_job and any(flags.values()):
                 client = await self.account_client(acc)
-                tree = await client.fetch_tree()
-                check_cancelled()
-                if new_h not in tree.nodes:
-                    await msg.edit_text("Folder was copied, but it could not be read for renaming. Check the destination.")
-                    return False
-                all_nodes = list(self.renamer.walk(tree, new_h, True)) + [tree.nodes[new_h]]
-                if len(all_nodes) != expected_count:
+                # A successful copy can become visible before all of its nodes.
+                # Poll only the listing; never replay the copy or a rename write.
+                for delay in (0, 0.5, 1, 2):
+                    check_cancelled()
+                    if delay and cancelled:
+                        try:
+                            await asyncio.wait_for(cancelled.wait(), timeout=delay)
+                        except asyncio.TimeoutError:
+                            pass
+                    elif delay:
+                        await asyncio.sleep(delay)
+                    check_cancelled()
+                    tree = await client.fetch_tree()
+                    check_cancelled()
+                    root = tree.nodes.get(new_h)
+                    if root is not None and not root.is_file:
+                        all_nodes = list(self.renamer.walk(tree, new_h, True)) + [root]
+                        if len(all_nodes) == expected_count and (
+                            not rename_in_copy or (
+                                root.name == expected_root_name and
+                                Counter((n.t, tuple(n.key), n.name) for n in all_nodes) == expected_names
+                            )
+                        ):
+                            break
+                else:
                     await msg.edit_text(
-                        "Folder was copied, but the imported tree is incomplete or unreadable. "
-                        "Check the destination before continuing."
+                        ("Folder copy ho gaya, lekin MEGA mein naye naam verify nahi hue. " if rename_in_copy else
+                         "Folder copy ho gaya, lekin MEGA ne poori listing nahi di. Rename shuru nahi hua. ") +
+                        "Naye account mein folder check karein; wahi link dobara bhejne se duplicate copy ban sakti hai."
                     )
                     return False
+            if rename_in_copy:
+                li["name"] = root.name
+                extra += f"\nRenamed: {renamed_count}"
+            elif is_job and any(flags.values()):
                 nodes = [node for node in all_nodes if (
                     flags["root"] if node.h == new_h else flags["files"] if node.is_file else flags["folders"]
                 )]
                 items = [(node, renamed) for node in nodes
-                         if (renamed := self.with_prefix(job_prefix, node.name)) != node.name]
-                if items:
-                    if cancelled:
-                        ok, failed = await client.rename_many(items, cancel_event=cancelled)
+                         if (renamed := self.import_name(job_prefix, node.name, node.is_file, job_keep_old)) != node.name]
+                try:
+                    if items:
+                        if cancelled:
+                            ok, failed = await client.rename_many(items, cancel_event=cancelled)
+                        else:
+                            ok, failed = await client.rename_many(items)
                     else:
-                        ok, failed = await client.rename_many(items)
-                else:
-                    ok, failed = [], 0
+                        ok, failed = [], 0
+                except MegaError as error:
+                    await msg.edit_text(
+                        f"Folder copy ho gaya, lekin rename confirm nahi hua (MEGA {error.code}: {describe(error)}). "
+                        "Naye account mein folder check karein; job automatically repeat nahi hogi."
+                    )
+                    return False
                 check_cancelled()
                 if failed:
                     await msg.edit_text(f"Folder copied; {len(ok)} renamed, {failed} failed. Check the destination.")
                     return False
+                li["name"] = next((name for node, name in ok if node.h == new_h), root.name)
                 extra += f"\nRenamed: {len(ok)}"
+            elif is_job:
+                extra += "\nRename skip hua: /jobsettings mein sab rename options OFF hain."
             prefix = (await self.get_state()).get("prefix")
             if not is_job and is_folder and new_h and prefix:
-                new_name = self.with_prefix(prefix, li["name"])
+                renamed = self.import_name(prefix, li["name"], False, await self.keep_original_names())
                 try:
-                    await self.run(acc, ms.rename, new_h, new_name)
-                    extra += f"\n🏷 Naya naam: {new_name} (purana: {li['name']})"
-                    li["name"] = new_name
+                    await self.run(acc, ms.rename, new_h, renamed)
+                    extra += f"\n🏷 Naya naam: {renamed} (purana: {li['name']})"
+                    li["name"] = renamed
                 except Exception as e:
                     await msg.edit_text(f"Link saved, but folder rename failed: {describe(e)}")
+                    return False
+            check_cancelled()
+            if promo:
+                try:
+                    added = await promotion.add_to_import(self, acc, new_h, is_folder, promo)
+                    if is_folder:
+                        expected_count += added
+                    extra += "\n📣 Promo file add hui" + ("" if is_folder else " (saved file ke bagal wale promo folder mein)")
+                except Exception:
+                    await msg.edit_text("Link copy ho gayi, lekin promo add confirm nahi hua. Destination check karein; duplicate se bachne ke liye link automatically retry nahi hogi.")
                     return False
             check_cancelled()
             share = ""
@@ -890,10 +1351,12 @@ class Manager:
                 kb = K([[B("✏️ Naam badlo", callback_data=f"r:{acc['id']}:{new_h}"),
                          B("📂 Kholo" if is_folder else "⚙️ Options", callback_data=f"{'o' if is_folder else 'i'}:{acc['id']}:{new_h}")]])
             await msg.edit_text(
-                "✅ " + sb("SAVE HO GAYA") + "\n\n"
-                f"{'📁' if is_folder else '📄'} {li['name']} ({gb(li['size'])}){extra}\n👤 {acc['label']}\n📂 {acc.get('save_folder_name') or 'Cloud Drive'}{warn}{share}"
-                + CREDIT,
-                disable_web_page_preview=True, reply_markup=kb,
+                "✅ <b>SAVE HO GAYA</b>\n"
+                "<blockquote>❝ Aapki file ready hai. ❞</blockquote>\n"
+                f"{'📁' if is_folder else '📄'} <b>{html.escape(str(li['name']))}</b> ({gb(li['size'])}){html.escape(extra)}"
+                f"\n👤 {html.escape(str(acc['label']))}\n📂 {html.escape(str(acc.get('save_folder_name') or 'Cloud Drive'))}"
+                f"{html.escape(warn)}{html.escape(share)}" + CREDIT,
+                parse_mode="HTML", disable_web_page_preview=True, reply_markup=kb,
             )
             return True
         except ms.FolderSourceError as e:
@@ -905,6 +1368,17 @@ class Manager:
 
     async def on_text(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         text = update.message.text.strip()
+        state = await self.get_state()
+        rename_id = state.get("inbox_rename_id")
+        if rename_id:
+            inbox = Inbox(self)
+            if not valid_name(text):
+                await update.message.reply_text("Valid filename bhejein (200 characters tak; / aur line breaks nahi).")
+                return
+            result = await inbox.items.update_one({"_id": rename_id, "user_id": self.user_id}, {"$set": {"name": text}})
+            await self.set_state(inbox_rename_id=None)
+            await update.message.reply_text("✅ Inbox filename update hua." if result.modified_count else "Item nahi mila ya filename same hai. /inbox check karein.")
+            return
         links = ms.LINK_RE.findall(text)
         if self.folder_job and not self.folder_job.get("url"):
             if len(links) != 1 or not ms.is_folder_link(links[0]):
@@ -920,21 +1394,36 @@ class Manager:
             await update.message.reply_text("Finish or cancel the current folder job first.")
             return
         if links:
-            automatic = (await self.get_state()).get("auto_create", False)
-            for url in links:
+            state = await self.get_state()
+            automatic = state.get("auto_create", False)
+            # Old versions switched automatic mode off after an interrupted job.
+            # Do not silently route its next folder to an existing account.
+            if not automatic and any(ms.is_folder_link(link) for link in links):
+                halted = state.get("auto_halted")
+                if halted is True or (halted is None and await self.folder_queue.has_interrupted()):
+                    await update.message.reply_text(
+                        "Auto-create pichli job par ruk gaya hai; folder copy nahi hua. "
+                        "/queue se pichli job check karein. Naya account chahiye to /autocreate on, "
+                        "existing account mein save karna ho to /autocreate off bhejein."
+                    )
+                    return
+            queue_ids = getattr(ctx, "_folder_queue_ids", {})
+            for index, url in enumerate(links):
                 if automatic and ms.is_folder_link(url):
-                    scope = await self.job_settings()
-                    prefix = (await self.renamer.user(update)).get("prefix")
-                    if any(scope.values()) and not prefix:
-                        await update.message.reply_text("Set a prefix with /prefix, or disable all rename options in /jobsettings.")
-                        return
-                    if not await self.auto_folder(update, url, prefix, scope):
+                    if index not in queue_ids:
+                        await update.message.reply_text("Auto-create setting badli hai. Folder link dobara bhejein.")
+                        break
+                    if not await self.process_queued_folder(update, queue_ids[index]):
                         break
                 elif not await self.save_link(update, url):
                     break
             return
         pending = (await self.get_state()).get("pending")
         if not pending:
+            try:
+                await Inbox(self).save_text(update, update.message.text)
+            except Exception:
+                await update.message.reply_text("Inbox mein save confirm nahi hua. Dobara bhejne se pehle /inbox check karein.")
             return
         await self.set_state(pending=None)
         acc = await self.get_account(pending["acc"])
@@ -955,6 +1444,56 @@ class Manager:
         except Exception as e:
             await update.message.reply_text(f"Nahi hua: {describe(e)}")
 
+    async def on_media(self, update, ctx):
+        try:
+            await Inbox(self).save_media(update, ctx)
+        except Exception:
+            await update.message.reply_text("Inbox mein save confirm nahi hua. Dobara bhejne se pehle /inbox check karein.")
+
+    async def cmd_inbox(self, update, ctx):
+        text, kb = await Inbox(self).listing(0)
+        await update.effective_chat.send_message(text, parse_mode="HTML", reply_markup=kb)
+
+    async def cmd_cancelinbox(self, update, ctx):
+        await self.set_state(inbox_rename_id=None)
+        await update.effective_chat.send_message("Inbox rename cancel hua.")
+
+    async def cmd_inboxauto(self, update, ctx):
+        if len(ctx.args) != 1 or ctx.args[0].lower() not in ("on", "off"):
+            await update.effective_chat.send_message("Use /inboxauto on ya /inboxauto off.")
+            return
+        await Inbox(self).set_auto(update, ctx.args[0].lower() == "on")
+
+    async def cmd_promo(self, update, ctx):
+        if ctx.args:
+            if len(ctx.args) == 1 and ctx.args[0].lower() == "off":
+                await self.set_state(promotion_item_id=None)
+                await update.effective_chat.send_message("📣 Promo OFF. Inbox file safe hai.")
+            else:
+                await update.effective_chat.send_message("Use /promo ya /promo off. File select karne ke liye /inbox kholein.")
+            return
+        state = await self.get_state()
+        ident = state.get("promotion_item_id")
+        item = await Inbox(self).item(ident) if ident else None
+        selected = html.escape(item['name']) if item else ("Unavailable: /inbox se dobara chunein" if ident else "OFF")
+        folder = html.escape(state.get("promotion_folder_name") or "Promotional")
+        await update.effective_chat.send_message(
+            f"📣 <b>Promo settings</b>\nFile: <code>{selected}</code>\nFolder: <code>{folder}</code>\n"
+            "Select: /inbox → Promo file chunein\nNaam: /promoname naam\nBand: /promo off",
+            parse_mode="HTML",
+        )
+
+    async def cmd_promoname(self, update, ctx):
+        name = " ".join(ctx.args).strip()
+        if not valid_name(name) or len(name) > 50:
+            await update.effective_chat.send_message("Use /promoname folder naam (1–50 characters; / aur line breaks nahi).")
+            return
+        await self.set_state(promotion_folder_name=name)
+        await update.effective_chat.send_message(f"📣 Promo folder naam set: <code>{html.escape(name)}</code>", parse_mode="HTML")
+
+    async def on_inbox_button(self, update, ctx):
+        await Inbox(self).button(update, ctx)
+
     async def on_button(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         q = update.callback_query
         await q.answer()
@@ -974,6 +1513,8 @@ class Manager:
                         except MegaError as error:
                             if error.code != -15:
                                 raise
+                    if account and account.get("email"):
+                        await self.vault.delete_email(account["email"])
                     await self.db.mega_accounts.delete_one({"id": arg})
                     await self.db.share_keys.delete_many({"acc": arg})
                     await self.db.bot_state.update_one({"_id": "owner", "active_account_id": arg}, {"$unset": {"active_account_id": ""}})
@@ -1001,7 +1542,7 @@ class Manager:
                     await q.edit_message_text("Ye account pehle hi hata diya gaya hai.")
                     return
                 kb = K([[B("Haan, hatao", callback_data=f"rx:{arg}"), B("Nahi", callback_data="accs")]])
-                await q.edit_message_text(f"{acc['label']} ({acc['email']}) bot se hata dein? MEGA par account aur files waise hi rahenge.", reply_markup=kb)
+                await q.edit_message_text(f"{acc['label']} ({acc['email']}) bot se hata dein? Saved credentials bhi delete honge. MEGA par account aur files waise hi rahenge.", reply_markup=kb)
                 return
             acc_id, _, arg = arg.partition(":")
             acc = await self.get_account(acc_id)
@@ -1068,12 +1609,21 @@ MANAGER_COMMANDS = {
     "newjob": "Create a new account and copy a folder",
     "autocreate": "Automatically create an account for each folder",
     "cancelauto": "Stop the current automatic job",
+    "queue": "View and resume saved folder jobs",
     "jobsettings": "Choose which items to rename",
     "verified": "Connect your verified new account",
     "resumejob": "Resume a waiting folder job",
     "cancelnewaccount": "Cancel pending signup",
     "accounts": "View and switch accounts",
+    "credentials": "View saved MEGA credentials privately",
+    "inbox": "View saved Telegram messages and files",
+    "inboxauto": "Toggle automatic inbox uploads",
+    "cancelinbox": "Cancel inbox rename",
+    "promo": "Manage promotional file for MEGA imports",
+    "promoname": "Set promotional folder name",
+    "savecredentials": "Save credentials for a managed account",
     "folders": "Browse MEGA folders and files",
+    "allfolders": "List main folders and sizes across your accounts",
     "newfolder": "Create a folder",
     "auto": "Toggle automatic account selection",
     "search": "Search managed accounts",
@@ -1087,19 +1637,35 @@ MANAGER_COMMANDS = {
 def attach_manager(app, renamer):
     manager = Manager(renamer)
     renamer.manager = manager
-    for name in MANAGER_COMMANDS:
-        handler = manager.cmd_start if name == "manager" else getattr(manager, f"cmd_{name}")
-        app.add_handler(CommandHandler(name, manager.guard(handler), filters=filters.UpdateType.MESSAGE))
-    app.add_handler(CommandHandler("myid", renamer.my_id))
-    async def open_job_settings(update, ctx):
-        await update.callback_query.answer()
-        await manager.cmd_jobsettings(update, ctx)
+    renamer.managers = {renamer.owner_id: manager}
 
-    app.add_handler(CallbackQueryHandler(manager.guard(open_job_settings), pattern=r"^jobsettings$"))
-    app.add_handler(CallbackQueryHandler(manager.guard(manager.on_autocreate_toggle), pattern=r"^autocreatetoggle$"))
-    app.add_handler(CallbackQueryHandler(manager.guard(manager.on_job_settings), pattern=r"^jobtoggle:(root|folders|files)$"))
+    def route(method):
+        async def dispatch(update, ctx):
+            user = update.effective_user
+            chat = update.effective_chat
+            instance = manager
+            if user and user.id != renamer.owner_id and chat and chat.type == "private":
+                if (await renamer.user(update)).get("authorized"):
+                    instance = renamer.managers.get(user.id)
+                    if instance is None:
+                        instance = Manager(renamer, user.id)
+                        renamer.managers[user.id] = instance
+            return await instance.guard(getattr(instance, method))(update, ctx)
+        return dispatch
+
+    for name in MANAGER_COMMANDS:
+        method = "cmd_start" if name == "manager" else f"cmd_{name}"
+        app.add_handler(CommandHandler(name, route(method), filters=filters.UpdateType.MESSAGE))
+    app.add_handler(CommandHandler("myid", renamer.my_id))
+    app.add_handler(CallbackQueryHandler(route("on_open_job_settings"), pattern=r"^jobsettings$"))
+    app.add_handler(CallbackQueryHandler(route("on_autocreate_toggle"), pattern=r"^autocreatetoggle$"))
+    app.add_handler(CallbackQueryHandler(route("on_job_settings"), pattern=r"^jobtoggle:(root|folders|files)$"))
+    app.add_handler(CallbackQueryHandler(route("on_job_name_mode"), pattern=r"^jobname:toggle$"))
+    app.add_handler(CallbackQueryHandler(route("on_credential_button"), pattern=r"^cred:(?:p:\d{1,6}|[vrd]:[0-9a-f]{32})$"))
+    app.add_handler(CallbackQueryHandler(route("on_inbox_button"), pattern=r"^ib:(?:p:\d{1,6}|[vruoaxdzyf]:[0-9a-f]{32})$"))
     app.add_handler(CallbackQueryHandler(
-        manager.guard(manager.on_button),
+        route("on_button"),
         pattern=r"^(?:(?:accs|auto|fo|wp)$|(?:ua|rx|rc|o|s|i|sh|d|dx|m|mv|mc|r|n):)",
     ))
-    app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, manager.guard(manager.on_text)))
+    app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, route("on_text")))
+    app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & (filters.PHOTO | filters.Document.ALL | filters.VIDEO | filters.AUDIO | filters.VOICE | filters.ANIMATION | filters.VIDEO_NOTE | filters.Sticker.ALL), route("on_media")))

@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from megabot.bot import MegaRenamerBot
 from megabot.manager import Manager
+from megabot.updater import now_ms
 
 
 def make_bot():
@@ -12,6 +13,42 @@ def make_bot():
     bot = MegaRenamerBot(store, 10)
     bot.send = AsyncMock()
     return bot, collection
+
+
+def test_setup_diagnostics_only_owner_private_and_no_host_claims(monkeypatch):
+    bot, collection = make_bot()
+    ctx = SimpleNamespace(args=[])
+    async def check():
+        monkeypatch.setenv('MEGABOT_UPDATER_ENABLED', 'false')
+        await bot.guard(bot.updater.setup, owner_only=True)(update(user=11), ctx)
+        collection.find_one.assert_not_awaited()
+        bot.send = AsyncMock()
+        await bot.guard(bot.updater.setup, owner_only=True)(update(), ctx)
+        text = bot.send.await_args.args[1]
+        assert 'Disabled' in text and 'Not checked' in text and 'install_updater.py' in text
+        collection.find_one.assert_not_awaited()
+        monkeypatch.setenv('MEGABOT_UPDATER_ENABLED', 'true')
+        collection.find_one.return_value = {'heartbeat_ms': now_ms(), 'state': 'idle'}
+        await bot.guard(bot.updater.setup, owner_only=True)(update(), ctx)
+        text = bot.send.await_args.args[1]
+        assert 'Online' in text and 'git branch --show-current' in text
+        assert bot.send.await_args.kwargs['reply_markup'].inline_keyboard[0][0].callback_data == 'upsetup:check'
+        denied = update(user=11)
+        denied.callback_query = SimpleNamespace(answer=AsyncMock())
+        await bot.updater.setup_callback(denied, ctx)
+        denied.callback_query.answer.assert_awaited_once_with('Owner ki private chat only.', show_alert=True)
+        group = update(chat_type='group')
+        group.callback_query = SimpleNamespace(answer=AsyncMock())
+        await bot.updater.setup_callback(group, ctx)
+        group.callback_query.answer.assert_awaited_once_with('Owner ki private chat only.', show_alert=True)
+        collection.find_one.return_value = {'heartbeat_ms': 0}
+        await bot.updater.setup(update(), ctx)
+        assert 'Offline' in bot.send.await_args.args[1]
+        collection.find_one.side_effect = RuntimeError('synthetic error')
+        await bot.updater.setup(update(), ctx)
+        assert 'Database check failed' in bot.send.await_args.args[1]
+        await bot.http.aclose()
+    asyncio.run(check())
 
 
 def update(user=10, chat_type="private"):
@@ -51,6 +88,17 @@ def test_pending_and_active_work_blocks_update(monkeypatch):
         collection.update_one.assert_not_awaited()
         await bot.http.aclose()
 
+    asyncio.run(check())
+
+
+def test_updater_waits_for_queue_persistence():
+    bot, collection = make_bot()
+
+    async def check():
+        bot.manager = SimpleNamespace(lock=asyncio.Lock(), auto_waiting=0, queue_saving=1,
+                                      pending_signup=None, folder_job=None)
+        assert bot.updater.busy()
+        await bot.http.aclose()
     asyncio.run(check())
 
 

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 import httpx
 
 from .crypto import (
-    a32_to_b64, a32_to_bytes, b64_to_a32, b64url_decode, b64url_encode, bytes_to_a32,
+    a32_to_bytes, b64_to_a32, b64url_decode, b64url_encode, bytes_to_a32,
     decrypt_attr, decrypt_key, decrypt_rsa_sid, encrypt_attr, encrypt_key, prepare_key, solve_hashcash, stringhash,
 )
 
@@ -202,8 +202,7 @@ class MegaClient:
         attrs = dict(node.attrs, n=new_name)
         return {
             "a": "a",
-            "attr": b64url_encode(encrypt_attr(attrs, node.k4)),
-            "key": a32_to_b64(encrypt_key(node.key, self.master_key)),
+            "at": b64url_encode(encrypt_attr(attrs, node.k4)),
             "n": node.h,
             "i": self.req_id,
         }

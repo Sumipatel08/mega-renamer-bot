@@ -42,6 +42,9 @@ def test_home_shows_owner_shortcuts_only_in_private_chat():
             await bot.start(other, SimpleNamespace())
             assert "/auth" not in bot.send.await_args.args[1]
             assert set(callbacks(bot.send.await_args.kwargs["reply_markup"])) == {"home:guide", "home:settings"}
+            await store.update_user(123, authorized=True)
+            await bot.start(other, SimpleNamespace())
+            assert {"accs", "fo", "jobsettings"} <= set(callbacks(bot.send.await_args.kwargs["reply_markup"]))
             await bot.start(make_update(OWNER, "group"), SimpleNamespace())
             assert "accs" not in callbacks(bot.send.await_args.kwargs["reply_markup"])
         finally:
@@ -103,7 +106,7 @@ def test_owner_accounts_shortcut_uses_existing_manager_guard():
             assert "/addaccount" in event.callback_query.edit_message_text.await_args.args[0]
             denied = make_update(123, action="accs")
             await manager.guard(manager.on_button)(denied, None)
-            denied.callback_query.answer.assert_awaited_once_with("Owner's private chat only.", show_alert=True)
+            denied.callback_query.answer.assert_awaited_once_with("Authorized user's private chat only.", show_alert=True)
         finally:
             await bot.http.aclose()
     run(check)

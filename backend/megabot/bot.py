@@ -14,42 +14,45 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 
 from .client import MegaClient, MegaError
 from .manager import MANAGER_COMMANDS, attach_manager
+from .names import EXT, new_name  # noqa: F401
 from .updater import UpdateCoordinator
 
 log = logging.getLogger("megabot")
 ON, OFF = "✅ Enabled", "🚫 Disabled"
-EXT = re.compile(r"\.(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{1,5}$")
 NOTIFY_EVERY = 600
 LOGIN_COOLDOWN = 120
 LINE = "━━━━━━━━━━━━━━━━━━"
 
 HELP = f"""☁️ <b>MEGA RENAMER</b>
-<i>Aapka cloud control center</i>
+<blockquote>❝ <b>Aapka cloud control center, aapka style.</b> ❞</blockquote>
 {LINE}
 🚀 <b>Shuru kaise karein</b>
 <b>1.</b> /login <code>email password [2fa]</code> (private chat)
 <b>2.</b> /prefix <code>@YourChannel [TG]</code>
 <b>3.</b> /rename
+↩️ /undo — pichla rename restore karein
 
 ⚙️ /settings  ·  📂 /folder  ·  🔁 /swap
 🆔 /id  ·  🚪 /logout
+🤖 /manager  ·  /autocreate on
+📥 /inbox — text, images aur files save karein
 
-🔒 MEGA session encrypted save hota hai; password store nahi hota.
+🔒 /login ka password save nahi hota. Manager credentials encrypted save hote hain.
 👇 Neeche buttons se guide ya settings kholein."""
 
 OWNER_HELP = f"""
 {LINE}
 👑 <b>Owner controls</b>
-/manager — accounts aur files manage karein
 /auth <code>user_id</code> · /unauth <code>user_id</code>
-/users · /stats
-/update · /updatestatus — host updater setup required"""
+/users · /stats · /credentials
+/update · /updatestatus · /updatesetup"""
 
 GUIDE = f"""📘 <b>Quick guide</b>
 {LINE}
 🔐 <b>Login:</b> /login <code>email password [2fa]</code>
 🏷 <b>Prefix:</b> /prefix <code>@YourChannel [TG]</code>
-⚡ <b>Rename:</b> /rename
+⚡ <b>Rename:</b> /rename → preview confirm karein
+↩️ <b>Undo:</b> /undo → matching names restore karein
 
 Default mode mein purana filename replace hota hai aur extension rehta hai:
 <code>Movie.mkv</code> → <code>@YourChannel [TG].mkv</code>
@@ -73,36 +76,30 @@ def home_keyboard(owner_private):
 
 
 
-def new_name(name, prefix, keep_old, is_file=True):
-    """Default: replace the whole name with the prefix (keeping the extension). Swap mode keeps the old name after the prefix."""
-    m = EXT.search(name) if is_file else None
-    ext = m.group(0) if m and m.start() > 0 else ""
-    if keep_old:
-        if name.startswith(prefix):
-            return None
-        sep = "" if prefix[-1] in " ._-" else " "
-        return f"{prefix}{sep}{name}"
-    result = f"{prefix}{ext}"
-    return None if result == name else result
-
-
 def bar(done, total, width=12):
     filled = round(width * done / total) if total else width
     return "▰" * filled + "▱" * (width - filled)
 
 
+def keep_old_names(user):
+    # Old installations may have swap enabled from a previous default/choice.
+    # The new default applies until a user explicitly chooses a mode again.
+    return user.get("name_mode_version") == 1 and bool(user.get("swap"))
+
+
 def summary(user):
     return (
-        f"🔤 Prefix: {html.escape(user.get('prefix') or 'Not set')}\n"
-        f"📂 Folder Rename: {ON if user.get('folders') else OFF}\n"
-        f"🔁 Swap Mode: {ON if user.get('swap') else OFF}"
+        f"🔤 <b>Prefix:</b> <code>{html.escape(user.get('prefix') or 'Not set')}</code>\n"
+        f"📂 <b>Folder Rename: {ON if user.get('folders') else OFF}</b>\n"
+        f"🔁 <b>Swap Mode: {ON if keep_old_names(user) else OFF}</b>\n"
+        f"📝 <b>Naam:</b> {'Prefix + purana naam' if keep_old_names(user) else 'Sirf prefix'}"
     )
 
 
 def settings_keyboard(user):
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(f"📂 Folders: {'ON' if user.get('folders') else 'OFF'}", callback_data="toggle:folders"),
-         InlineKeyboardButton(f"🔁 Swap: {'ON' if user.get('swap') else 'OFF'}", callback_data="toggle:swap")],
+         InlineKeyboardButton(f"📝 Naam: {'Prefix + purana' if keep_old_names(user) else 'Sirf prefix'}", callback_data="toggle:swap")],
         [InlineKeyboardButton("🏠 Main menu", callback_data="home:overview")],
     ])
 
@@ -147,7 +144,10 @@ class MegaRenamerBot:
         self.busy_accounts = set()
         self.notified = {}
         self.fail_until = {}
+        self.signup_after = 0
+        self.signup_lock = asyncio.Lock()
         self.manager = None
+        self.managers = {}
         self.updater = UpdateCoordinator(self)
 
     async def send(self, update, text, **kw):
@@ -192,12 +192,13 @@ class MegaRenamerBot:
     def home_text(self, update):
         return HELP + (OWNER_HELP if self.is_owner(update) else "")
 
-    def home_buttons(self, update):
+    async def home_buttons(self, update):
         chat = update.effective_chat
-        return home_keyboard(bool(chat and chat.type == "private" and self.is_owner(update)))
+        user = await self.user(update) if update.effective_user else {}
+        return home_keyboard(bool(chat and chat.type == "private" and (self.is_owner(update) or user.get("authorized"))))
 
     async def start(self, update: Update, ctx):
-        await self.send(update, self.home_text(update), reply_markup=self.home_buttons(update))
+        await self.send(update, self.home_text(update), reply_markup=await self.home_buttons(update))
 
     async def on_home(self, update: Update, ctx):
         query = update.callback_query
@@ -212,7 +213,7 @@ class MegaRenamerBot:
                 await query.answer("⛔ Not authorized", show_alert=True)
                 return
             await query.answer()
-            await query.edit_message_text(f"⚙️ <b>Settings</b>\n{LINE}\n{summary(user)}",
+            await query.edit_message_text(f"⚙️ <b>Rename settings</b>\n{LINE}\n{summary(user)}\n\n<blockquote>❝ /rename ka naam mode button se badlein. ❞</blockquote>\nImported folders ke liye /jobsettings.",
                                           parse_mode=ParseMode.HTML, reply_markup=settings_keyboard(user))
             return
         await query.answer()
@@ -221,7 +222,7 @@ class MegaRenamerBot:
             await query.edit_message_text(GUIDE, parse_mode=ParseMode.HTML, reply_markup=keyboard)
         elif action == "overview":
             await query.edit_message_text(self.home_text(update), parse_mode=ParseMode.HTML,
-                                          reply_markup=self.home_buttons(update))
+                                          reply_markup=await self.home_buttons(update))
 
     async def my_id(self, update: Update, ctx):
         await self.send(update, f"🆔 Your ID: <code>{update.effective_user.id}</code>")
@@ -236,18 +237,23 @@ class MegaRenamerBot:
             await self.send(update, "❌ The prefix can't contain <code>/</code> or be longer than 200 characters.")
             return
         await self.store.update_user(update.effective_user.id, prefix=value)
-        await self.send(update, f"✅ Prefix updated to: {html.escape(value)}")
+        await self.send(update, f"✅ <b>Prefix updated to: {html.escape(value)}</b>\n"
+                                "<blockquote>❝ Aapka naam, aapki pehchaan. ❞</blockquote>")
 
     def toggle(self, field, label):
         async def handler(update: Update, ctx):
-            val = not (await self.user(update)).get(field)
-            await self.store.update_user(update.effective_user.id, **{field: val})
+            user = await self.user(update)
+            val = not (keep_old_names(user) if field == "swap" else user.get(field))
+            fields = {field: val}
+            if field == "swap":
+                fields["name_mode_version"] = 1
+            await self.store.update_user(update.effective_user.id, **fields)
             await self.send(update, f"{label}: {ON if val else OFF}")
         return handler
 
     async def settings(self, update: Update, ctx):
         u = await self.user(update)
-        await self.send(update, f"⚙️ <b>Settings</b>\n{LINE}\n{summary(u)}", reply_markup=settings_keyboard(u))
+        await self.send(update, f"⚙️ <b>Settings</b>\n{LINE}\n{summary(u)}\n\n<blockquote>❝ /rename ka naam mode button se badlein. ❞</blockquote>\nImported folders ke liye /jobsettings.", reply_markup=settings_keyboard(u))
 
     async def on_toggle(self, update: Update, ctx):
         q = update.callback_query
@@ -256,10 +262,14 @@ class MegaRenamerBot:
             return
         field = q.data.split(":", 1)[1]
         u = await self.user(update)
-        await self.store.update_user(update.effective_user.id, **{field: not u.get(field)})
+        value = not (keep_old_names(u) if field == "swap" else u.get(field))
+        fields = {field: value}
+        if field == "swap":
+            fields["name_mode_version"] = 1
+        await self.store.update_user(update.effective_user.id, **fields)
         u = await self.user(update)
         await q.answer("Updated")
-        await q.edit_message_text(f"⚙️ <b>Settings</b>\n{LINE}\n{summary(u)}", parse_mode=ParseMode.HTML, reply_markup=settings_keyboard(u))
+        await q.edit_message_text(f"⚙️ <b>Settings</b>\n{LINE}\n{summary(u)}\n\n<blockquote>❝ /rename ka naam mode button se badlein. ❞</blockquote>\nImported folders ke liye /jobsettings.", parse_mode=ParseMode.HTML, reply_markup=settings_keyboard(u))
 
     @account_operation
     async def rename(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE, u):
@@ -272,56 +282,18 @@ class MegaRenamerBot:
         tg = update.effective_user
         await self.run_rename(update, ctx, u, tg)
 
-    async def run_rename(self, update, ctx, u, tg, *, get_client=None, expire_session=None):
-        prefix, folders, swap = u["prefix"], bool(u.get("folders")), bool(u.get("swap"))
-        status = await self.send(update, "🔐 Connecting to MEGA…")
-        t0 = time.perf_counter()
-        last = [0.0]
+    async def run_rename(self, update, ctx, u, tg, *, get_client=None, expire_session=None, managed_account=None):
+        from .rename_review import RenameReview
+        await RenameReview(self).preview(update, ctx, u, get_client=get_client,
+                                         expire_session=expire_session, managed_account=managed_account)
 
-        async def progress(done, total):
-            if time.perf_counter() - last[0] < 1.2 or done >= total:
-                return
-            last[0] = time.perf_counter()
-            await self.safe_edit(status, f"⚡ <b>Renaming…</b>\n<code>{bar(done, total)}</code> {done * 100 // total}%\n{done}/{total} items")
+    async def undo_rename(self, update, ctx):
+        from .rename_review import RenameReview
+        await RenameReview(self).last_undo(update, ctx)
 
-        client = None
-        try:
-            client = await get_client() if get_client else await self.get_client(update, ctx, u)
-            if not client:
-                await self.safe_edit(status, "⏳ Too many failed logins. Wait a couple of minutes before trying again (this protects your MEGA account).")
-                return
-            await self.safe_edit(status, "📂 Reading your cloud drive…")
-            tree = await client.fetch_tree()
-            items = [(n, nn) for n in self.walk(tree, tree.root, folders) if (nn := new_name(n.name, prefix, swap, n.is_file))]
-            if items:
-                await self.safe_edit(status, f"⚡ <b>Renaming…</b>\n<code>{bar(0, len(items))}</code> 0%\n0/{len(items)} items")
-            ok, failed = await client.rename_many(items, on_progress=progress) if items else ([], 0)
-        except MegaError as e:
-            if e.code == -15 and (client or len(ctx.args) < 2):
-                if expire_session:
-                    await expire_session()
-                else:
-                    await self.store.logout(tg.id)
-                command = "/addaccount" if expire_session else "/login"
-                await self.safe_edit(status, f"❌ Your MEGA session expired. Log in again with {command} <code>email password [2fa]</code>")
-            else:
-                await self.safe_edit(status, f"❌ {html.escape(str(e))}. Stopped. Check your drive; some changes may already have been applied.")
-            await self.store.log("WARN", f"tg:{tg.id} rename failed ({e})")
-            return
-        except Exception as e:
-            log.exception("rename crashed")
-            await self.safe_edit(status, "❌ Unexpected error. Please try again.")
-            await self.store.log("ERROR", f"tg:{tg.id} rename crashed: {type(e).__name__}: {str(e)[:200]}")
-            return
-        dt = time.perf_counter() - t0
-        await self.store.add_job({
-            "tg_id": tg.id, "username": tg.username or tg.first_name, "mode": "swap" if swap else "replace", "args": prefix,
-            "folder": "/", "total": len(items), "ok": len(ok), "failed": failed, "duration": round(dt, 2),
-            "speed": round(len(ok) / dt, 1), "status": "done" if not failed else ("partial" if ok else "failed"),
-        })
-        await self.store.log("INFO" if not failed else "WARN", f"tg:{tg.id} renamed {len(ok)}/{len(items)} items in {dt:.2f}s")
-        head = f"✅ Renamed {len(ok)} items" + (f" · ❗{failed} failed" if failed else "") if items else "✅ Nothing to rename — everything already matches."
-        await self.safe_edit(status, f"{head}\n\n{summary(u)}\n⏱️ {dt:.2f}s")
+    async def on_rename_review(self, update, ctx):
+        from .rename_review import RenameReview
+        await RenameReview(self).button(update, ctx)
 
     async def mega_login(self, tg_id, args):
         """Full login (rate-limited). Saves the session so MEGA sees a single login, not one per rename."""
@@ -478,11 +450,11 @@ class MegaRenamerBot:
 
 COMMANDS = [
     ("login", "Login to MEGA once"), ("prefix", "Set your prefix"), ("rename", "Rename everything"), ("logout", "Logout"), ("settings", "Settings panel"),
-    ("folder", "Toggle folder rename"), ("swap", "Toggle keep-old-name mode"), ("id", "Show your ID"), ("start", "Help"),
-]
-OWNER_COMMANDS = COMMANDS + list(MANAGER_COMMANDS.items()) + [
+    ("folder", "Toggle folder rename"), ("swap", "Toggle keep-old-name mode"), ("undo", "Undo the last direct rename"), ("id", "Show your ID"), ("start", "Help"),
+] + list(MANAGER_COMMANDS.items())
+OWNER_COMMANDS = COMMANDS + [
     ("auth", "Authorize a user"), ("unauth", "Remove a user"), ("users", "List users"), ("stats", "Bot stats"),
-    ("update", "Update the deployment"), ("updatestatus", "Check the update"),
+    ("update", "Update the deployment"), ("updatestatus", "Check the update"), ("updatesetup", "Updater setup and diagnostics"),
 ]
 
 
@@ -492,10 +464,10 @@ def build_application(token, store, owner_id):
     open_cmds = {"start": bot.start, "help": bot.start, "id": bot.my_id}
     user_cmds = {
         "login": bot.login, "logout": bot.logout, "prefix": bot.prefix, "rename": bot.rename, "settings": bot.settings,
-        "folder": bot.toggle("folders", "📂 Folder Rename"), "swap": bot.toggle("swap", "🔁 Swap Mode"),
+        "folder": bot.toggle("folders", "📂 Folder Rename"), "swap": bot.toggle("swap", "🔁 Swap Mode"), "undo": bot.undo_rename,
     }
     owner_cmds = {"auth": bot.auth, "unauth": bot.unauth, "users": bot.users, "stats": bot.stats,
-                  "update": bot.updater.request, "updatestatus": bot.updater.status}
+                  "update": bot.updater.request, "updatestatus": bot.updater.status, "updatesetup": bot.updater.setup}
     for name, fn in open_cmds.items():
         app.add_handler(CommandHandler(name, fn))
     for name, fn in user_cmds.items():
@@ -504,6 +476,8 @@ def build_application(token, store, owner_id):
         app.add_handler(CommandHandler(name, bot.guard(fn, owner_only=True)))
     app.add_handler(CallbackQueryHandler(bot.on_home, pattern=r"^home:(overview|guide|settings)$"))
     app.add_handler(CallbackQueryHandler(bot.on_toggle, pattern=r"^toggle:(folders|swap)$"))
+    app.add_handler(CallbackQueryHandler(bot.updater.setup_callback, pattern=r"^upsetup:check$"))
+    app.add_handler(CallbackQueryHandler(bot.on_rename_review, pattern=r"^rp:(?:(?:p|q):[0-9a-f]{32}:\d{1,6}|[cxude]:[0-9a-f]{32})$"))
     app.add_handler(CallbackQueryHandler(bot.on_auth_button, pattern=r"^auth:\d+$"))
     attach_manager(app, bot)
     app.add_error_handler(bot.on_error)

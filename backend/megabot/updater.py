@@ -4,6 +4,7 @@ import logging
 import os
 import time
 import uuid
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 log = logging.getLogger(__name__)
 ID = "compose-updater"
@@ -41,9 +42,11 @@ class UpdateCoordinator:
 
     def busy(self):
         manager = self.bot.manager
+        managers = list(getattr(self.bot, "managers", {}).values())
+        if manager and manager not in managers:
+            managers.append(manager)
         return (any(lock.locked() for lock in self.bot.locks.values()) or bool(self.bot.busy_accounts)
-                or bool(manager and (manager.lock.locked() or manager.auto_waiting
-                                     or manager.pending_signup or manager.folder_job)))
+                or any(m.lock.locked() or m.auto_waiting or getattr(m, "queue_saving", 0) or m.pending_signup or m.folder_job for m in managers))
 
     async def request(self, update, ctx):
         if not update.effective_chat or update.effective_chat.type != "private":
@@ -53,7 +56,7 @@ class UpdateCoordinator:
             await self.bot.send(update, "Usage: /update (server ki current tracking branch update hogi).")
             return
         if not enabled():
-            await self.bot.send(update, "Updater configured nahi hai. Server par updater setup karein.")
+            await self.bot.send(update, "Updater configured nahi hai. Owner ki private chat mein /updatesetup kholein.")
             return
         if self.maintenance or self.busy():
             await self.bot.send(update, "⏳ Update ya MEGA job chal raha hai, ya signup/folder job pending hai. Pehle use finish ya cancel karein.")
@@ -79,6 +82,48 @@ class UpdateCoordinator:
             await self.bot.send(update, "Updater offline hai, update chal raha hai, ya pichla result pending hai. /updatestatus se check karein.")
             return
         await self.bot.send(update, "🔄 Update request bhej di. Build aur restart ke waqt bot kuch der unavailable ho sakta hai.")
+
+    async def setup(self, update, ctx):
+        if not update.effective_chat or update.effective_chat.type != "private":
+            await self.bot.send(update, "👑 /updatesetup owner ki private chat mein use karein.")
+            return
+        state = "Not checked"
+        if enabled():
+            try:
+                doc = await self.collection.find_one({"_id": ID})
+                if doc and doc.get("requires_manual_repair"):
+                    state = "Repair required"
+                elif doc and doc.get("heartbeat_ms", 0) >= now_ms() - 30000:
+                    state = "Online"
+                else:
+                    state = "Offline"
+            except Exception:
+                state = "Database check failed"
+        text = (
+            "🛠 <b>Updater setup</b>\n"
+            f"Bot setting: <b>{'Enabled' if enabled() else 'Disabled'}</b>\n"
+            f"Host worker: <b>{state}</b>\n\n"
+            "Linux VPS + Docker Compose par repo folder mein:\n"
+            "1. <code>backend/.env</code> mein <code>MEGABOT_UPDATER_ENABLED=true</code> set karein.\n"
+            "2. <code>docker compose up -d --build</code>\n"
+            "3. <code>python3 scripts/install_updater.py</code>\n\n"
+            "Custom <code>BACKEND_ENV_FILE</code> ho to wahi file edit karein.\n"
+            "Phir /updatestatus check karein. Current tracking branch update hoti hai; "
+            "server par <code>git branch --show-current</code> aur "
+            "<code>git rev-parse --abbrev-ref @{upstream}</code> se verify karein.\n"
+            "Render/Railway jaise platforms par host updater available hona zaroori hai."
+        )
+        await self.bot.send(update, text, reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton('🔄 Dobara check', callback_data='upsetup:check')]
+        ]))
+
+    async def setup_callback(self, update, ctx):
+        query = update.callback_query
+        if not update.effective_user or not self.bot.is_owner(update) or not update.effective_chat or update.effective_chat.type != 'private':
+            await query.answer('Owner ki private chat only.', show_alert=True)
+            return
+        await query.answer()
+        await self.setup(update, ctx)
 
     async def status(self, update, ctx):
         if not update.effective_chat or update.effective_chat.type != "private":

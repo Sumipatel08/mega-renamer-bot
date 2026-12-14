@@ -180,8 +180,9 @@ def test_renameactive_uses_selected_session():
             await manager.set_state(active_account_id="selected")
             actual_sessions = []
 
-            async def rename(req, ctx, user, tg, *, get_client, expire_session):
+            async def rename(req, ctx, user, tg, *, get_client, expire_session, managed_account):
                 actual_sessions.append((await get_client()).sid)
+                assert managed_account['id'] == 'selected'
                 assert user["prefix"] == "New prefix"
                 await expire_session()
 
@@ -253,11 +254,12 @@ def test_save_public_folder_resolves_copy_and_never_retries(reply, expected):
             session = MegaClient(http, "saved", master_key, "owner")
             link_key = master_key if expected == "wrong_key" else share_key
             url = f"https://mega.nz/folder/{public_handle}#{a32_to_b64(link_key)}"
-            manager = Manager(SimpleNamespace(store=SimpleNamespace(db=None)))
+            manager = Manager(SimpleNamespace(owner_id=OWNER, store=SimpleNamespace(db=None)))
             acc = {"id": "one", "label": "Test", "save_folder": dest_handle}
             manager.account_client = AsyncMock(return_value=session)
             manager.refresh_storage = AsyncMock(return_value={"used": 0, "total": 1000})
             manager.get_state = AsyncMock(return_value={})
+            manager.set_state = AsyncMock()
             manager.get_share_link = AsyncMock(return_value="https://mega.nz/folder/PUBLIC02#synthetic")
             req, _ = update()
             result = await manager.save_link(req, url, account=acc)
@@ -281,6 +283,93 @@ def test_save_public_folder_resolves_copy_and_never_retries(reply, expected):
         needs_readback = reply in ([], ["sequence", {"e": []}], {"f": []})
         assert calls == ["f", "f", "p"] + (["f"] if needs_readback else [])
     asyncio.run(flow())
+
+
+@pytest.mark.parametrize("empty_reply", [False, True])
+def test_automatic_copy_verifies_unicode_names_from_real_decoding_paths(empty_reply):
+    from megabot import promotion
+    from megabot.crypto import decrypt_key, b64_to_a32
+
+    async def flow():
+        share_key, master_key = [9, 10, 11, 12], [1, 2, 3, 4]
+        entries = [
+            ("ROOT", None, 1, [5, 6, 7, 8], {"n": "Source ❤️"}),
+            ("SUB", "ROOT", 1, [7, 8, 9, 10], {"n": "हिंदी ❤️"}),
+            ("FILE", "SUB", 0, [1, 2, 3, 4, 5, 6, 7, 8], {"n": "फ़ाइल.mkv", "c": "fingerprint"}),
+        ]
+        node_map = {handle: (key, attrs) for handle, _, _, key, attrs in entries}
+        copied, calls = [], []
+        def name_key(key):
+            return [key[i] ^ key[i + 4] for i in range(4)] if len(key) == 8 else key
+        def respond(req):
+            commands = json.loads(req.content)
+            cmd, = commands
+            calls.append(cmd["a"])
+            if cmd["a"] == "f" and "n" in req.url.params:
+                nodes = []
+                for h, parent, kind, key, attrs in entries:
+                    node = {"h": h, "t": kind, "k": "ROOT:" + a32_to_b64(encrypt_key(key, share_key)),
+                            "a": b64url_encode(encrypt_attr(attrs, name_key(key)))}
+                    if parent:
+                        node["p"] = parent
+                    nodes.append(node)
+                return httpx.Response(200, json=[{"f": nodes}])
+            if cmd["a"] == "f":
+                return httpx.Response(200, json=[{"f": [{"h": "DRIVE", "t": 2}] + copied}])
+            assert cmd["a"] == "p" and not copied
+            id_map = {"ROOT": "NEWROOT", "SUB": "NEWSUB", "FILE": "NEWFILE"}
+            for node in cmd["n"]:
+                old_handle = node["h"]
+                key = decrypt_key(b64_to_a32(node["k"]), master_key)
+                assert list(key) == node_map[old_handle][0]
+                copied.append({"h": id_map[old_handle], "t": node["t"],
+                               "p": id_map.get(node.get("p"), "DRIVE"), "u": "owner",
+                               "k": "owner:" + node["k"], "a": node["a"]})
+            return httpx.Response(200, json=[[] if empty_reply else {"f": [{"h": "NEWROOT", "p": "DRIVE"}]}])
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            client = MegaClient(http, "sid", master_key, "owner")
+            manager = Manager(SimpleNamespace(owner_id=OWNER, store=SimpleNamespace(db=None),
+                                              walk=MegaRenamerBot.walk))
+            # Bind the real walk method used to traverse imported children.
+            manager.renamer.walk = lambda tree, h, folders: MegaRenamerBot.walk(manager.renamer, tree, h, folders)
+            manager.account_client = AsyncMock(return_value=client)
+            manager.refresh_storage = AsyncMock(return_value={"used": 0, "total": 1000})
+            manager.get_state = AsyncMock(return_value={})
+            manager.set_state = AsyncMock()
+            manager.get_share_link = AsyncMock(return_value="https://example.invalid/link")
+            req, _ = update()
+            url = "https://mega.nz/folder/PUBLIC01#" + a32_to_b64(share_key)
+            with patch.object(promotion, "prepare", new=AsyncMock(return_value=None)):
+                result = await manager.save_link(req, url, account={"id": "one", "label": "Test"},
+                    job_prefix="Channel", job_scope={"root": True, "folders": False, "files": True},
+                    job_keep_old=False, rename_on_copy=True)
+            assert result is True, req.message.reply_text.return_value.edit_text.await_args.args[0]
+            assert calls.count("p") == 1
+            assert "<b>Channel</b>" in req.message.reply_text.return_value.edit_text.await_args.args[0]
+            manager.get_share_link.assert_awaited_once_with({"id": "one", "label": "Test"}, "NEWROOT", expected_count=3)
+            tree = await client.fetch_tree()
+            assert tree.nodes["NEWSUB"].name == "हिंदी ❤️"
+            assert tree.nodes["NEWFILE"].name == "Channel.mkv"
+    asyncio.run(flow())
+
+
+@pytest.mark.parametrize("name", ["हिंदी ❤️", "café", "cafÃ©"])
+@pytest.mark.parametrize("sdk_attributes", [False, True])
+def test_manager_session_decodes_original_attributes_as_utf8(name, sdk_attributes):
+    from mega.crypto import encrypt_attr as sdk_encrypt_attr
+
+    key, master_key = [5, 6, 7, 8], [1, 2, 3, 4]
+    attrs = {"n": name, "description": "हिंदी", "note": "cafÃ©"}
+    encrypted = (sdk_encrypt_attr if sdk_attributes else encrypt_attr)(attrs, key)
+    client = SimpleNamespace(master_key=master_key, req_id="test")
+    session = ms.SessionMega(client, None)
+    node = {"h": "CHILD", "t": 1, "u": "owner",
+            "k": "owner:" + a32_to_b64(encrypt_key(key, master_key)),
+            "a": b64url_encode(encrypted)}
+    result = session._process_file(node, {})
+    assert result["a"] == attrs
+    assert list(result["key"]) == key
 
 
 @pytest.mark.parametrize("padding", [b"", b"x" * 11])
@@ -422,7 +511,7 @@ def test_new_folder_job_targets_only_created_account_and_imported_tree(scope, re
 
             async def rename(items):
                 assert {node.h for node, _ in items} == renamed
-                assert all(name.startswith("Channel ") for _, name in items)
+                assert all(name == ("Channel.mkv" if node.is_file else "Channel") for node, name in items)
                 return items, 0
             mock_client.rename_many.side_effect = rename
 
@@ -489,6 +578,95 @@ def test_folder_job_stops_before_share_on_partial_rename():
         finally:
             await bot.http.aclose()
     run(check)
+
+
+@pytest.mark.parametrize("eventually_visible", [True, False])
+@pytest.mark.parametrize("rename_on_copy", [False, True])
+def test_automatic_import_waits_for_complete_tree_before_renaming(eventually_visible, rename_on_copy):
+    from megabot.client import Node, Tree
+    from megabot.crypto import b64url_decode, decrypt_attr
+
+    async def check():
+        bot = MegaRenamerBot(SimpleNamespace(db=object()), OWNER)
+        manager = Manager(bot)
+        acc = {"id": "new", "email": "new@example.invalid", "label": "New account"}
+        partial = Tree(root="drive")
+        partial.add(Node("copy", "drive", 1, "Movie", {"n": "Movie"}, [1] * 4, [1] * 4))
+        complete = Tree(root="drive")
+        complete.add(Node("copy", "drive", 1, "Movie", {"n": "Movie"}, [1] * 4, [1] * 4))
+        complete.add(Node("file", "copy", 0, "Film.mkv", {"n": "Film.mkv", "c": "fingerprint"}, [2] * 8, [0] * 4))
+        complete.add(Node("unrelated", "drive", 0, "Other.mkv", {"n": "Other.mkv"}, [], []))
+        writes = []
+
+        def mega(request):
+            commands = json.loads(request.content)
+            writes.append(commands)
+            results = []
+            for cmd in commands:
+                if cmd["a"] != "a" or "at" not in cmd or "key" in cmd:
+                    results.append(-2)
+                    continue
+                node = complete.nodes[cmd["n"]]
+                attrs = decrypt_attr(b64url_decode(cmd["at"]), node.k4)
+                assert attrs == dict(node.attrs, n={"copy": "Channel", "file": "Channel.mkv"}[node.h])
+                results.append(0)
+            return httpx.Response(200, json=results)
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(mega))
+        client = MegaClient(http, sid="synthetic", master_key=[3] * 4)
+        last = complete if eventually_visible or rename_on_copy else partial
+        client.fetch_tree = AsyncMock(side_effect=[Tree(root="drive"), partial, last, last])
+        req, _ = update()
+        cancelled = asyncio.Event()
+        payload = [
+            {"h": "source", "t": 1, "name": "Movie", "_attrs": {"n": "Movie"}, "key": [1] * 4},
+            {"h": "original", "p": "source", "t": 0, "s": 10, "name": "Film.mkv",
+             "_attrs": {"n": "Film.mkv", "c": "fingerprint"}, "key": [2] * 8},
+        ]
+        def copy(_account, operation, *args):
+            if operation == ms.public_folder_nodes:
+                return payload
+            assert operation == ms.import_folder_link
+            if rename_on_copy:
+                prepared = args[2]
+                attrs = [decrypt_attr(b64url_decode(n["a"]), key) for n, key in zip(prepared, ([1] * 4, [0] * 4))]
+                assert attrs == [{"n": "Channel"}, {"n": "Channel.mkv", "c": "fingerprint"}]
+                assert payload[0]["_attrs"]["n"] == "Movie"
+                if eventually_visible:
+                    for node, attr in zip((complete.nodes["copy"], complete.nodes["file"]), attrs):
+                        node.name, node.attrs = attr["n"], attr
+            return "copy"
+        op = AsyncMock(side_effect=copy)
+        try:
+            with patch.object(manager, "run", new=op), \
+                    patch.object(manager, "set_state", new=AsyncMock()), \
+                    patch.object(manager, "get_state", new=AsyncMock(return_value={})), \
+                    patch.object(manager, "account_client", new=AsyncMock(return_value=client)), \
+                    patch.object(manager, "refresh_storage", new=AsyncMock(return_value={"used": 0, "total": 1000})), \
+                    patch.object(manager, "get_share_link", new=AsyncMock(return_value="https://mega.nz/folder/new#share")) as share, \
+                    patch("megabot.promotion.prepare", new=AsyncMock(return_value=None)):
+                result = await manager.save_link(
+                    req, "https://mega.nz/folder/ABCDEFGH#key", account=acc,
+                    job_prefix="Channel", job_scope="all", cancelled=cancelled, job_keep_old=False,
+                    rename_on_copy=rename_on_copy,
+                )
+            assert op.await_count == 2  # One source read and one copy.
+            if eventually_visible:
+                assert result is True
+                assert client.fetch_tree.await_count == 3
+                assert [[cmd["n"] for cmd in batch] for batch in writes] == ([] if rename_on_copy else [["file", "copy"]])
+                share.assert_awaited_once_with(acc, "copy", expected_count=2)
+                assert "<b>Channel</b>" in req.message.reply_text.return_value.edit_text.call_args.args[0]
+            else:
+                assert result is False
+                assert client.fetch_tree.await_count == 4
+                assert not writes
+                share.assert_not_awaited()
+        finally:
+            await http.aclose()
+            await bot.http.aclose()
+
+    asyncio.run(check())
 
 
 def test_signup_key_setup_uses_existing_keys_without_writing():
@@ -599,8 +777,9 @@ def test_job_settings_are_owner_only_persistent_and_snapshotted():
             req, ctx = update()
             await manager.guard(manager.cmd_jobsettings)(req, ctx)
             keyboard = req.effective_chat.send_message.call_args.kwargs["reply_markup"]
-            assert len(keyboard.inline_keyboard) == 3
-            assert all("ON" in row[0].text for row in keyboard.inline_keyboard)
+            assert len(keyboard.inline_keyboard) == 4
+            assert all("ON" in row[0].text for row in keyboard.inline_keyboard[:3])
+            assert keyboard.inline_keyboard[3][0].callback_data == "jobname:toggle"
 
             denied, ctx = update(owner=OWNER + 1)
             denied.callback_query = SimpleNamespace(
@@ -695,7 +874,7 @@ def test_new_job_all_switches_off_allows_no_prefix():
             req, ctx = update()
             await manager.guard(manager.cmd_newjob)(req, ctx)
             assert manager.folder_job == {
-                "prefix": None, "scope": {"root": False, "folders": False, "files": False},
+                "prefix": None, "scope": {"root": False, "folders": False, "files": False}, "keep_old": False,
             }
         finally:
             manager.clear_folder_job()
@@ -842,7 +1021,7 @@ def test_autocreate_owner_only_and_settings_persist():
             req, ctx = update(args=["on"])
             await manager.guard(manager.cmd_autocreate)(req, ctx)
             assert (await Manager(bot).get_state())["auto_create"] is True
-            assert "Passwords are not saved" in req.effective_chat.send_message.call_args.args[0]
+            assert "credentials encrypted save honge" in req.effective_chat.send_message.call_args.args[0]
             req, ctx = update(args=["off"])
             await manager.guard(manager.cmd_autocreate)(req, ctx)
             assert (await manager.get_state())["auto_create"] is False
@@ -874,8 +1053,10 @@ def test_automatic_folder_creates_one_account_then_imports_and_shares():
                 assert args[1] == generated_passwords[0]
                 await save(args[0], saved)
                 return saved
-            async def finish(req, url, *, account, job_prefix, job_scope, cancelled):
+            async def finish(req, url, *, account, job_prefix, job_scope, cancelled, job_keep_old, rename_on_copy):
                 events.append("copy-rename-share")
+                assert rename_on_copy is True
+                assert job_keep_old is False
                 assert account["email"] == "synthetic@example.invalid"
                 assert url.endswith("#key") and job_prefix == "Channel"
                 assert job_scope == {"root": False, "folders": True, "files": True}
@@ -1125,7 +1306,8 @@ def test_automatic_folder_messages_are_queued_and_serialized():
             await store.update_user(OWNER, prefix="Channel")
             await manager.set_state(auto_create=True)
 
-            async def process(req, url, prefix, scope):
+            async def process(req, url, prefix, scope, *, keep_old):
+                assert keep_old is False
                 calls.append(url)
                 if len(calls) == 1:
                     entered.set()
@@ -1163,7 +1345,8 @@ def test_queued_auto_link_is_not_processed_after_mode_stops():
         try:
             await store.update_user(OWNER, prefix="Channel")
             await manager.set_state(auto_create=True)
-            async def process(req, url, prefix, scope):
+            async def process(req, url, prefix, scope, *, keep_old):
+                assert keep_old is False
                 calls.append(url)
                 entered.set()
                 await release.wait()
